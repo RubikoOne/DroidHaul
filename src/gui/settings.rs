@@ -1,0 +1,74 @@
+//! Preferences kept between runs in `%APPDATA%\mtpx\settings.txt` (one `key=value` per line).
+
+use std::path::PathBuf;
+
+use mtpx::transfer::Conflict;
+
+#[derive(Clone)]
+pub struct Settings {
+    pub local_dir: Option<PathBuf>,
+    pub conflict: Conflict,
+    pub verify: bool,
+    pub show_hidden: bool,
+    /// Use ADB when the device allows it.
+    pub prefer_adb: bool,
+    /// Names from the device root to the last folder shown.
+    pub device_path: Vec<String>,
+    pub split: f32,
+}
+
+impl Default for Settings {
+    fn default() -> Settings {
+        Settings {
+            local_dir: None,
+            conflict: Conflict::SkipSameSize,
+            verify: false,
+            show_hidden: false,
+            prefer_adb: true,
+            device_path: Vec::new(),
+            split: 0.5,
+        }
+    }
+}
+
+fn file() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("mtpx").join("settings.txt"))
+}
+
+impl Settings {
+    pub fn load() -> Settings {
+        let mut s = Settings::default();
+        let Some(text) = file().and_then(|f| std::fs::read_to_string(f).ok()) else { return s };
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once('=') else { continue };
+            match key.trim() {
+                "local_dir" if !value.is_empty() => s.local_dir = Some(PathBuf::from(value)),
+                "conflict" => s.conflict = Conflict::from_key(value).unwrap_or(s.conflict),
+                "verify" => s.verify = value == "1",
+                "show_hidden" => s.show_hidden = value == "1",
+                "prefer_adb" => s.prefer_adb = value != "0",
+                "device_path" => s.device_path = value.split('/').filter(|p| !p.is_empty()).map(String::from).collect(),
+                "split" => s.split = value.parse().unwrap_or(0.5f32).clamp(0.2, 0.8),
+                _ => {}
+            }
+        }
+        s
+    }
+
+    pub fn save(&self) {
+        let Some(path) = file() else { return };
+        let _ = std::fs::create_dir_all(path.parent().unwrap());
+        let flag = |b: bool| if b { "1" } else { "0" };
+        let text = format!(
+            "local_dir={}\nconflict={}\nverify={}\nshow_hidden={}\nprefer_adb={}\ndevice_path={}\nsplit={:.3}\n",
+            self.local_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+            self.conflict.key(),
+            flag(self.verify),
+            flag(self.show_hidden),
+            flag(self.prefer_adb),
+            self.device_path.join("/"),
+            self.split,
+        );
+        let _ = std::fs::write(path, text);
+    }
+}

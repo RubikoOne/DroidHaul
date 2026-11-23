@@ -1,0 +1,1806 @@
+//! Desktop window: the PC on the left, the device on the right, transfers along the bottom.
+
+// Release builds have no console window; debug builds keep one for log output.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod dnd;
+mod dragout;
+mod local;
+mod pane;
+mod settings;
+mod shot;
+mod theme;
+mod worker;
+
+/// Debug log to stderr when MTPX_DEBUG is set.
+#[macro_export]
+macro_rules! dlog {
+    ($($t:tt)*) => {
+        if std::env::var_os("MTPX_DEBUG").is_some() {
+            eprintln!("[{:?}] {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() % 100000, format!($($t)*));
+        }
+    };
+}
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Align2, Color32, Key, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use mtpx::backend::Kind;
+use mtpx::transfer::{Conflict, Control, Job, Options, Phase, RemoteDir, RemoteItem, Snapshot, Spec};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+use pane::{Action, Crumb, Env, Pane, Placeholder, Row, Side};
+use settings::Settings;
+use theme::{BODY, Pal, SMALL, font, icon, icon_button, semibold};
+use worker::{Cmd, DeviceSlot, Msg, Session, Target};
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("MTP Transfer")
+            .with_inner_size([1200.0, 760.0])
+            .with_min_inner_size([780.0, 480.0])
+            // Makes winit initialise OLE; our own drop target then replaces winit's.
+            .with_drag_and_drop(true),
+        ..Default::default()
+    };
+    eframe::run_native("MTP Transfer", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}
+
+// ---------------------------------------------------------------------------
+// State
+
+#[derive(Clone, PartialEq)]
+enum ConnState {
+    Connecting,
+    Ready,
+    Lost,
+    Failed(String),
+}
+
+struct Conn {
+    session: Session,
+    slot: String,
+    name: String,
+    kind: Kind,
+    state: ConnState,
+    root_id: String,
+}
+
+struct JobView {
+    id: u64,
+    title: String,
+    spec: Spec,
+    opts: Options,
+    snap: Arc<Mutex<Snapshot>>,
+    control: Arc<Control>,
+    done: bool,
+    /// Open this local file when the job finishes (double-clicked device file).
+    open_after: Option<PathBuf>,
+    /// Delete this temporary folder when the job finishes.
+    cleanup: Option<PathBuf>,
+    show_details: bool,
+    /// Copying into a drag-and-drop staging folder.
+    staging: bool,
+}
+
+enum Dialog {
+    NewFolder { side: Side, name: String },
+    Rename { side: Side, row: Row, name: String },
+    Delete { side: Side, rows: Vec<Row> },
+}
+
+struct Toast {
+    text: String,
+    error: bool,
+    at: Instant,
+}
+
+struct App {
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+    settings: Settings,
+    devices: Vec<DeviceSlot>,
+    adb_available: bool,
+    conn: Option<Conn>,
+    next_session: u64,
+    /// Mode picked by hand for a device; otherwise the preference decides.
+    chosen_mode: Option<(String, Kind)>,
+    local: Pane,
+    device: Pane,
+    active: Side,
+    /// Device folders still to open after a listing, by name (restoring the last place).
+    pending_path: VecDeque<String>,
+    space: Option<(u64, u64)>,
+    jobs: Vec<JobView>,
+    next_job: u64,
+    strip_open: bool,
+    dialog: Option<Dialog>,
+    toasts: Vec<Toast>,
+    drops: Arc<Mutex<dnd::Shared>>,
+    /// Drags out of the window whose staging folders still need deleting.
+    drag_outs: Vec<(Arc<dragout::OutState>, PathBuf, u64)>,
+    /// The next job someone is waiting on (opening a file, a drop): run it first.
+    next_urgent: bool,
+    /// When the panes were last refreshed to show a running transfer's progress.
+    live_refresh: Instant,
+    drop_target: Option<(windows::Win32::Foundation::HWND, windows::Win32::System::Ole::IDropTarget)>,
+    script: VecDeque<String>,
+    script_wait: Option<Instant>,
+    /// Synthetic input for scripted tests, one batch per frame.
+    inject: VecDeque<(Vec<egui::Event>, egui::Modifiers)>,
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>) -> App {
+        theme::install(&cc.egui_ctx);
+        let (tx, rx) = channel();
+        worker::spawn_watcher(tx.clone(), cc.egui_ctx.clone());
+
+        let drops = Arc::new(Mutex::new(dnd::Shared::default()));
+        let mut drop_target = None;
+        if let Ok(handle) = cc.window_handle() {
+            if let RawWindowHandle::Win32(h) = handle.as_raw() {
+                let hwnd = windows::Win32::Foundation::HWND(h.hwnd.get() as *mut _);
+                drop_target = dnd::register(hwnd, drops.clone(), cc.egui_ctx.clone()).ok().map(|t| (hwnd, t));
+            }
+        }
+
+        let settings = Settings::load();
+        let mut app = App {
+            tx,
+            rx,
+            devices: Vec::new(),
+            adb_available: false,
+            conn: None,
+            next_session: 1,
+            chosen_mode: None,
+            local: Pane::new(Side::Local),
+            device: Pane::new(Side::Device),
+            active: Side::Local,
+            pending_path: VecDeque::new(),
+            space: None,
+            jobs: Vec::new(),
+            next_job: 1,
+            strip_open: false,
+            dialog: None,
+            toasts: Vec::new(),
+            drops,
+            drop_target,
+            drag_outs: Vec::new(),
+            next_urgent: false,
+            live_refresh: Instant::now(),
+            script: std::env::var("MTPX_SCRIPT").map(|s| s.split(';').map(|p| p.trim().to_string()).collect()).unwrap_or_default(),
+            script_wait: None,
+            inject: VecDeque::new(),
+            settings,
+        };
+        app.local.show_hidden = app.settings.show_hidden;
+        app.device.show_hidden = app.settings.show_hidden;
+        let start = app.settings.local_dir.clone().filter(|p| p.is_dir());
+        match start {
+            Some(p) => app.local_go(local_crumbs(&p), false),
+            None => app.local_go(Vec::new(), false),
+        }
+        app
+    }
+
+    fn toast(&mut self, text: impl Into<String>, error: bool) {
+        self.toasts.push(Toast { text: text.into(), error, at: Instant::now() });
+    }
+
+    fn ready(&self) -> bool {
+        self.conn.as_ref().is_some_and(|c| c.state == ConnState::Ready)
+    }
+
+    fn active_jobs(&self) -> usize {
+        self.jobs.iter().filter(|j| !j.done).count()
+    }
+
+    fn device_name(&self) -> String {
+        self.conn
+            .as_ref()
+            .map(|c| c.name.clone())
+            .or_else(|| self.devices.first().map(|d| d.name.clone()))
+            .unwrap_or_else(|| "Device".into())
+    }
+
+    // -----------------------------------------------------------------------
+    // Connections
+
+    fn preferred_kind(&self, slot: &DeviceSlot) -> Kind {
+        if let Some((key, kind)) = &self.chosen_mode {
+            if key == &slot.key {
+                let possible = match kind {
+                    Kind::Adb => slot.adb_ready(),
+                    Kind::Mtp => slot.mtp.is_some(),
+                };
+                if possible {
+                    return *kind;
+                }
+            }
+        }
+        if slot.adb_ready() && (self.settings.prefer_adb || slot.mtp.is_none()) { Kind::Adb } else { Kind::Mtp }
+    }
+
+    fn connect(&mut self, slot: DeviceSlot, kind: Kind, ctx: &egui::Context) {
+        dlog!("connect {} {:?}", slot.key, kind);
+        let target = match (kind, &slot.mtp, &slot.adb) {
+            (Kind::Adb, _, Some(a)) => Target::Adb { serial: a.serial.clone(), fallback: slot.mtp.clone() },
+            (_, Some(m), _) => Target::Mtp(m.clone()),
+            (_, None, Some(a)) => Target::Adb { serial: a.serial.clone(), fallback: None },
+            _ => return,
+        };
+        let id = self.next_session;
+        self.next_session += 1;
+        let session = worker::connect(id, target.clone(), self.tx.clone(), ctx.clone());
+        let root_id = match target.kind() {
+            Kind::Mtp => mtpx::mtp::ROOT_ID.to_string(),
+            Kind::Adb => String::new(),
+        };
+        // Keep the place when switching modes: folder names are the same either way.
+        let names: Vec<String> = match &self.conn {
+            Some(c) if c.slot == slot.key => self.device.crumbs.iter().map(|c| c.name.clone()).collect(),
+            _ => self.settings.device_path.clone(),
+        };
+        self.conn = Some(Conn { session, slot: slot.key.clone(), name: slot.name.clone(), kind: target.kind(), state: ConnState::Connecting, root_id });
+        self.space = None;
+        self.pending_path = names.into();
+        self.device.go(Vec::new(), false);
+        self.device.clear_history();
+    }
+
+    fn on_devices(&mut self, slots: Vec<DeviceSlot>, adb_available: bool, ctx: &egui::Context) {
+        dlog!("devices: {:?}", slots.iter().map(|s| (&s.key, s.mtp.is_some(), s.adb.as_ref().map(|a| &a.state))).collect::<Vec<_>>());
+        self.devices = slots;
+        self.adb_available = adb_available;
+        let busy = self.active_jobs() > 0;
+        if let Some(c) = &self.conn {
+            let slot = self.devices.iter().find(|d| d.key == c.slot).cloned();
+            match slot {
+                // Gone, and nothing is waiting for it: forget it.
+                None if !busy => {
+                    self.conn = None;
+                    self.device.go(Vec::new(), false);
+                }
+                // Switch to the faster mode when it becomes available (e.g. debugging was just allowed).
+                Some(slot) if !busy && self.preferred_kind(&slot) != c.kind && !matches!(c.state, ConnState::Connecting) => {
+                    let kind = self.preferred_kind(&slot);
+                    self.connect(slot, kind, ctx);
+                }
+                Some(slot) if matches!(c.state, ConnState::Failed(_)) => {
+                    let kind = self.preferred_kind(&slot);
+                    self.connect(slot, kind, ctx);
+                }
+                _ => {}
+            }
+        }
+        if self.conn.is_none() {
+            if let Some(slot) = self.devices.first().cloned() {
+                let kind = self.preferred_kind(&slot);
+                self.connect(slot, kind, ctx);
+            }
+        }
+    }
+
+    fn session_id(&self) -> u64 {
+        self.conn.as_ref().map(|c| c.session.id).unwrap_or(0)
+    }
+
+    // -----------------------------------------------------------------------
+    // Navigation
+
+    fn local_go(&mut self, crumbs: Vec<Crumb>, remember: bool) {
+        let req = self.local.go(crumbs, remember);
+        self.load_local(req);
+    }
+
+    fn load_local(&mut self, req: u64) {
+        match self.local.crumbs.last() {
+            None => self.local.set_rows(local::roots()),
+            Some(c) => {
+                let path = PathBuf::from(&c.key);
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(Msg::LocalListing { req, result: local::list(&path) });
+                });
+                self.settings.local_dir = Some(PathBuf::from(&c.key));
+            }
+        }
+        if self.local.crumbs.is_empty() {
+            self.settings.local_dir = None;
+        }
+    }
+
+    fn device_go(&mut self, crumbs: Vec<Crumb>, remember: bool) {
+        let req = self.device.go(crumbs, remember);
+        self.load_device(req);
+    }
+
+    fn load_device(&mut self, req: u64) {
+        let Some(conn) = &self.conn else { return };
+        if conn.state == ConnState::Connecting {
+            return;
+        }
+        let id = self.device.crumbs.last().map(|c| c.key.clone()).unwrap_or_else(|| conn.root_id.clone());
+        dlog!("list req {req} id {id:?}");
+        let _ = conn.session.browse.send(Cmd::List { req, id });
+        if let Some(storage) = self.device.crumbs.first() {
+            let _ = conn.session.browse.send(Cmd::Space { storage_id: storage.key.clone() });
+        } else {
+            self.space = None;
+        }
+    }
+
+    fn reload(&mut self, side: Side) {
+        match side {
+            Side::Local => {
+                let req = self.local.reload();
+                self.load_local(req);
+            }
+            Side::Device => {
+                let req = self.device.reload();
+                self.load_device(req);
+            }
+        }
+    }
+
+    fn pane_action(&mut self, side: Side, action: Action) {
+        let pane = match side {
+            Side::Local => &mut self.local,
+            Side::Device => &mut self.device,
+        };
+        match action {
+            Action::Focus => self.active = side,
+            Action::Navigate(crumbs) => self.go(side, crumbs, true),
+            Action::Back => {
+                if let Some(c) = pane.take_back() {
+                    self.go(side, c, false);
+                }
+            }
+            Action::Forward => {
+                if let Some(c) = pane.take_forward() {
+                    self.go(side, c, false);
+                }
+            }
+            Action::Up => {
+                let mut c = pane.crumbs.clone();
+                if c.pop().is_some() {
+                    self.go(side, c, true);
+                }
+            }
+            Action::Refresh => self.reload(side),
+            Action::Open(row) => self.open(side, row),
+            Action::Copy(rows) => self.copy(side, rows, None),
+            Action::DropHere { rows, into } => {
+                let from = if side == Side::Device { Side::Local } else { Side::Device };
+                self.copy(from, rows, into);
+            }
+            Action::Delete(rows) => self.dialog = Some(Dialog::Delete { side, rows }),
+            Action::Rename(row) => self.dialog = Some(Dialog::Rename { side, name: row.name.clone(), row }),
+            Action::NewFolder => {
+                let taken: Vec<String> = pane.rows().iter().map(|r| r.name.to_lowercase()).collect();
+                let name = mtpx::transfer::unique_name("New folder", |n| taken.contains(&n.to_lowercase()));
+                self.dialog = Some(Dialog::NewFolder { side, name });
+            }
+            Action::Reveal(row) => {
+                if let Some(p) = &row.path {
+                    local::reveal(p);
+                }
+            }
+            Action::TypedPath(text) => self.typed_path(side, text),
+        }
+    }
+
+    fn go(&mut self, side: Side, crumbs: Vec<Crumb>, remember: bool) {
+        match side {
+            Side::Local => self.local_go(crumbs, remember),
+            Side::Device => {
+                self.pending_path.clear();
+                self.device_go(crumbs, remember);
+            }
+        }
+    }
+
+    fn typed_path(&mut self, side: Side, text: String) {
+        let text = text.trim().trim_matches('"').to_string();
+        match side {
+            Side::Local => {
+                let p = PathBuf::from(&text);
+                if text.is_empty() || text.eq_ignore_ascii_case("this pc") {
+                    self.local_go(Vec::new(), true);
+                } else if p.is_dir() {
+                    self.local_go(local_crumbs(&p), true);
+                } else {
+                    self.toast(format!("Can't find the folder {text}"), true);
+                }
+            }
+            Side::Device => {
+                let device = self.device_name();
+                let names: Vec<String> = text
+                    .split(['/', '\\'])
+                    .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case(&device))
+                    .map(String::from)
+                    .collect();
+                self.device_go(Vec::new(), true);
+                self.pending_path = names.into();
+            }
+        }
+    }
+
+    fn open(&mut self, side: Side, row: Row) {
+        match side {
+            Side::Local => {
+                if let Some(p) = &row.path {
+                    local::open(p);
+                }
+            }
+            Side::Device => {
+                // Copy it to a temporary folder, then open it from there.
+                let Some(item) = self.remote_item(&row) else { return };
+                let dir = std::env::temp_dir().join("mtpx-open").join(format!("{}", self.next_job));
+                let file = dir.join(mtpx::transfer::local_name(&row.name));
+                let opts = Options { conflict: Conflict::Replace, ..self.options() };
+                self.next_urgent = true;
+                self.start_job(Spec::Download { sources: vec![item], dest: dir }, opts, Some(file), None);
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Transfers
+
+    fn options(&self) -> Options {
+        Options { conflict: self.settings.conflict, verify: self.settings.verify, retries: 3 }
+    }
+
+    fn remote_item(&self, row: &Row) -> Option<RemoteItem> {
+        let entry = row.entry.clone()?;
+        let mut path: Vec<String> = self.device.crumbs.iter().map(|c| c.name.clone()).collect();
+        path.push(row.name.clone());
+        Some(RemoteItem { entry, path })
+    }
+
+    /// The device folder to copy into: a folder row, or the open folder.
+    fn remote_dest(&self, into: Option<&Row>) -> Option<RemoteDir> {
+        let storage = self.device.crumbs.first()?;
+        let mut path: Vec<String> = self.device.crumbs.iter().map(|c| c.name.clone()).collect();
+        let id = match into {
+            Some(row) => {
+                path.push(row.name.clone());
+                row.key.clone()
+            }
+            None => self.device.crumbs.last()?.key.clone(),
+        };
+        Some(RemoteDir { id, path, storage_id: storage.key.clone() })
+    }
+
+    fn local_dest(&self, into: Option<&Row>) -> Option<PathBuf> {
+        match into {
+            Some(row) => row.path.clone(),
+            None => self.local.crumbs.last().map(|c| PathBuf::from(&c.key)),
+        }
+    }
+
+    /// Copy rows from `from` to the other side (into a folder row there, or its open folder).
+    fn copy(&mut self, from: Side, rows: Vec<Row>, into: Option<Row>) {
+        if rows.is_empty() {
+            return;
+        }
+        match from {
+            Side::Local => {
+                if !self.ready() {
+                    self.toast("Connect the device first", true);
+                    return;
+                }
+                let Some(dest) = self.remote_dest(into.as_ref()) else {
+                    self.toast("Open a storage or folder on the device first", true);
+                    return;
+                };
+                let sources: Vec<PathBuf> = rows.iter().filter_map(|r| r.path.clone()).collect();
+                self.start_job(Spec::Upload { sources, dest }, self.options(), None, None);
+            }
+            Side::Device => {
+                let Some(dest) = self.local_dest(into.as_ref()) else {
+                    self.toast("Open a folder on this PC first", true);
+                    return;
+                };
+                let sources: Vec<RemoteItem> = rows.iter().filter_map(|r| self.remote_item(r)).collect();
+                self.start_job(Spec::Download { sources, dest }, self.options(), None, None);
+            }
+        }
+    }
+
+    fn start_job(&mut self, spec: Spec, opts: Options, open_after: Option<PathBuf>, cleanup: Option<PathBuf>) -> Option<u64> {
+        let Some(conn) = &self.conn else {
+            self.toast("Connect the device first", true);
+            return None;
+        };
+        let id = self.next_job;
+        self.next_job += 1;
+        let job = Job::new(id, spec.clone(), opts);
+        let view = JobView {
+            id,
+            title: job.title.clone(),
+            spec,
+            opts,
+            snap: job.snap.clone(),
+            control: job.control.clone(),
+            done: false,
+            open_after,
+            cleanup,
+            show_details: false,
+            staging: false,
+        };
+        let urgent = std::mem::take(&mut self.next_urgent);
+        if conn.session.jobs.send(Cmd::Job(Box::new(job), urgent)).is_err() {
+            self.toast("The connection to the device was closed", true);
+            return None;
+        }
+        self.jobs.push(view);
+        Some(id)
+    }
+
+    fn retry(&mut self, id: u64) {
+        let Some(j) = self.jobs.iter().find(|j| j.id == id) else { return };
+        // Files that made it are skipped, the rest are copied again.
+        let opts = Options { conflict: Conflict::SkipSameSize, ..j.opts };
+        let spec = j.spec.clone();
+        self.start_job(spec, opts, None, None);
+    }
+
+    fn on_job_done(&mut self, job: u64) {
+        let Some(j) = self.jobs.iter_mut().find(|j| j.id == job) else { return };
+        j.done = true;
+        let snap = j.snap.lock().unwrap().clone();
+        let (open_after, cleanup) = (j.open_after.take(), j.cleanup.take());
+        let upload = matches!(j.spec, Spec::Upload { .. } | Spec::Delete { .. });
+        let staging = j.staging;
+        if let Some(dir) = cleanup {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        if let Some(file) = open_after {
+            if snap.phase == Phase::Done && file.exists() {
+                local::open(&file);
+            }
+        }
+        if snap.failed_files > 0 {
+            self.toast(snap.summary.clone(), true);
+            self.strip_open = true;
+        }
+        if upload {
+            self.reload(Side::Device);
+        } else if !staging {
+            self.reload(Side::Local);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Messages from the threads
+
+    fn pump(&mut self, ctx: &egui::Context) {
+        while let Ok(msg) = self.rx.try_recv() {
+            let current = self.session_id();
+            match &msg {
+                Msg::Listing { session, req, result } => dlog!("listing s{session} r{req} (want s{current} r{}) ok={}", self.device.req, result.is_ok()),
+                Msg::Connected { session } => dlog!("connected s{session}"),
+                Msg::Lost { session } => dlog!("lost s{session}"),
+                Msg::Back { session } => dlog!("back s{session}"),
+                Msg::ConnectFailed { session, error } => dlog!("failed s{session}: {error}"),
+                Msg::JobDone { job, .. } => dlog!("job done {job}"),
+                _ => {}
+            }
+            match msg {
+                Msg::Devices { slots, adb_available } => self.on_devices(slots, adb_available, ctx),
+                Msg::Connected { session } if session == current => {
+                    if let Some(c) = &mut self.conn {
+                        c.state = ConnState::Ready;
+                    }
+                    let req = self.device.reload();
+                    self.load_device(req);
+                }
+                Msg::ConnectFailed { session, error } if session == current => {
+                    if let Some(c) = &mut self.conn {
+                        c.state = ConnState::Failed(error);
+                    }
+                }
+                Msg::Lost { session } if session == current => {
+                    if let Some(c) = &mut self.conn {
+                        c.state = ConnState::Lost;
+                    }
+                }
+                Msg::SwitchedToMtp { session } if session == current => {
+                    if let Some(c) = &mut self.conn {
+                        c.kind = Kind::Mtp;
+                        c.state = ConnState::Ready;
+                        c.root_id = mtpx::mtp::ROOT_ID.to_string();
+                        // MTP allows one operation at a time: browse through the job thread.
+                        c.session.browse = c.session.jobs.clone();
+                    }
+                    // Object IDs differ between the modes: find the same folder again by name.
+                    let names: Vec<String> = self.device.crumbs.iter().map(|c| c.name.clone()).collect();
+                    self.device_go(Vec::new(), false);
+                    self.pending_path = names.into();
+                    self.toast("ADB stopped responding, so the transfer continues over MTP", false);
+                }
+                Msg::Back { session } if session == current => {
+                    if let Some(c) = &mut self.conn {
+                        c.state = ConnState::Ready;
+                    }
+                    self.reload(Side::Device);
+                    self.toast("The device is back. Transfers continue.", false);
+                }
+                Msg::Listing { session, req, result } if session == current && req == self.device.req => {
+                    self.on_device_listing(result);
+                }
+                Msg::Space { session, storage_id, value } if session == current => {
+                    if self.device.crumbs.first().is_some_and(|c| c.key == storage_id) {
+                        self.space = value;
+                    }
+                    if let Some((total, free)) = value {
+                        for r in self.device.rows_mut().iter_mut().filter(|r| r.key == storage_id) {
+                            r.note = format!("{} free of {}", mtpx::human_size(free), mtpx::human_size(total));
+                        }
+                    }
+                }
+                Msg::OpDone { session, result } if session == current => {
+                    match result {
+                        Ok(text) => self.toast(text, false),
+                        Err(e) => self.toast(e, true),
+                    }
+                    self.reload(Side::Device);
+                }
+                Msg::JobDone { job, .. } => self.on_job_done(job),
+                Msg::LocalListing { req, result } if req == self.local.req => match result {
+                    Ok(rows) => self.local.set_rows(rows),
+                    Err(e) => self.local.set_error(e),
+                },
+                _ => {}
+            }
+        }
+    }
+
+    fn on_device_listing(&mut self, result: Result<Vec<mtpx::backend::Entry>, String>) {
+        let at_root = self.device.crumbs.is_empty();
+        match result {
+            Ok(entries) => {
+                let mut rows: Vec<Row> = entries
+                    .into_iter()
+                    .filter(|e| !e.name.ends_with(mtpx::transfer::PART_SUFFIX))
+                    .map(Row::from_entry)
+                    .collect();
+                if at_root {
+                    for r in &mut rows {
+                        r.icon = icon::HARD_DRIVE;
+                        r.hidden = false;
+                        if let Some(c) = &self.conn {
+                            let _ = c.session.browse.send(Cmd::Space { storage_id: r.key.clone() });
+                        }
+                    }
+                }
+                // Restore the last place, or step into the only storage.
+                let next = if let Some(name) = self.pending_path.front().cloned() {
+                    match rows.iter().find(|r| r.is_dir && r.name.eq_ignore_ascii_case(&name)) {
+                        Some(r) => {
+                            self.pending_path.pop_front();
+                            Some(r.clone())
+                        }
+                        None => {
+                            self.pending_path.clear();
+                            None
+                        }
+                    }
+                } else if at_root && rows.len() == 1 {
+                    Some(rows[0].clone())
+                } else {
+                    None
+                };
+                self.device.set_rows(rows);
+                if let Some(r) = next {
+                    let mut crumbs = self.device.crumbs.clone();
+                    crumbs.push(Crumb { key: r.key, name: r.name });
+                    self.device_go(crumbs, false);
+                } else {
+                    self.settings.device_path = self.device.crumbs.iter().map(|c| c.name.clone()).collect();
+                }
+            }
+            Err(e) => {
+                self.pending_path.clear();
+                self.device.set_error(e);
+            }
+        }
+    }
+
+    fn take_external_drops(&mut self) {
+        let (drops, errors) = {
+            let mut s = self.drops.lock().unwrap();
+            (std::mem::take(&mut s.drops), std::mem::take(&mut s.errors))
+        };
+        for e in errors {
+            self.toast(e, true);
+        }
+        for d in drops {
+            if d.side != Side::Device {
+                continue;
+            }
+            let into = d.key.as_ref().and_then(|k| self.device.rows().iter().find(|r| &r.key == k).cloned());
+            match self.remote_dest(into.as_ref()) {
+                Some(dest) if self.ready() => {
+                    self.start_job(Spec::Upload { sources: d.paths, dest }, self.options(), None, d.temp);
+                }
+                _ => {
+                    self.toast("Open a folder on the device first, then drop the files there", true);
+                    if let Some(t) = d.temp {
+                        let _ = std::fs::remove_dir_all(t);
+                    }
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Scripted runs for testing: MTPX_SCRIPT="local=C:\x;device=Internal shared storage/Download;
+    // select=all@local;copy=local;wait=jobs;shot=out.png;exit"
+
+    fn run_script(&mut self, ctx: &egui::Context) {
+        if self.script.is_empty() {
+            return;
+        }
+        if let Some(until) = self.script_wait {
+            if Instant::now() < until {
+                ctx.request_repaint_after(Duration::from_millis(100));
+                return;
+            }
+            self.script_wait = None;
+        }
+        let busy = self.local.loading
+            || self.device.loading
+            || !self.pending_path.is_empty()
+            || self.conn.as_ref().is_some_and(|c| c.state == ConnState::Connecting);
+        let step = self.script.front().cloned().unwrap_or_default();
+        let (cmd, arg) = step.split_once('=').unwrap_or((step.as_str(), ""));
+        let needs_idle = !matches!(cmd, "sleep" | "exit");
+        if busy && needs_idle {
+            ctx.request_repaint_after(Duration::from_millis(100));
+            return;
+        }
+        let side_of = |s: &str| if s.ends_with("device") { Side::Device } else { Side::Local };
+        match cmd {
+            "local" => self.typed_path(Side::Local, arg.to_string()),
+            "device" => self.typed_path(Side::Device, arg.to_string()),
+            "mode" => {
+                if let Some(slot) = self.devices.first().cloned() {
+                    let kind = if arg == "mtp" { Kind::Mtp } else { Kind::Adb };
+                    self.chosen_mode = Some((slot.key.clone(), kind));
+                    self.connect(slot, kind, ctx);
+                }
+            }
+            "select" => {
+                let (what, side) = arg.split_once('@').unwrap_or((arg, "local"));
+                let pane = if side_of(side) == Side::Local { &mut self.local } else { &mut self.device };
+                if what == "all" {
+                    pane.selected = pane.rows().iter().filter(|r| pane.show_hidden || !r.hidden).map(|r| r.key.clone()).collect();
+                } else {
+                    let key = pane.rows().iter().find(|r| r.name == what).map(|r| r.key.clone());
+                    if let Some(k) = key {
+                        pane.selected.insert(k);
+                    }
+                }
+            }
+            "copy" => {
+                let side = side_of(arg);
+                let rows = if side == Side::Local { self.local.selected_rows() } else { self.device.selected_rows() };
+                self.copy(side, rows, None);
+            }
+            "delete" => {
+                let rows = self.device.selected_rows();
+                let targets: Vec<RemoteItem> = rows.iter().filter_map(|r| self.remote_item(r)).collect();
+                self.start_job(Spec::Delete { targets }, self.options(), None, None);
+            }
+            "mkdir" => self.make_folder(side_of(arg.split_once('@').map(|x| x.1).unwrap_or("device")), arg.split('@').next().unwrap_or("x").to_string()),
+            "wait" if arg == "jobs" => {
+                if self.active_jobs() > 0 {
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                    return;
+                }
+            }
+            "sleep" => self.script_wait = Some(Instant::now() + Duration::from_secs_f32(arg.parse().unwrap_or(1.0))),
+            "open" => self.strip_open = true,
+            // Drop files as if dragged from Explorer: olesim=x,y,path|path...
+            // Take the checked device items like an async Explorer drop would: dragsim=<folder>
+            "dragsim" => {
+                let rows = self.device.selected_rows();
+                if let Some((files, snap, temp, job)) = self.stage_drag(rows) {
+                    let dest = PathBuf::from(arg);
+                    let _ = std::fs::create_dir_all(&dest);
+                    match dragout::simulate_target(files, snap, dest) {
+                        Ok(copied) => eprintln!("dragsim copied {} top-level items", copied.len()),
+                        Err(e) => eprintln!("dragsim failed: {e:#}"),
+                    }
+                    let state = dragout::OutState::default();
+                    self.drag_outs.push((Arc::new(state), temp, job));
+                }
+            }
+            "olesim" => {
+                let mut parts = arg.splitn(3, ',');
+                let (x, y) = (parts.next().and_then(|v| v.parse::<f32>().ok()), parts.next().and_then(|v| v.parse::<f32>().ok()));
+                let paths: Vec<PathBuf> = parts.next().unwrap_or("").split('|').map(PathBuf::from).collect();
+                if let (Some((hwnd, target)), Some(x), Some(y)) = (&self.drop_target, x, y) {
+                    let ppp = ctx.pixels_per_point();
+                    if let Err(e) = dnd::simulate_drop(target, *hwnd, &paths, ((x * ppp) as i32, (y * ppp) as i32)) {
+                        eprintln!("olesim failed: {e:#}");
+                    }
+                }
+            }
+            // Mouse input in points: click=x,y  dclick=x,y  rclick=x,y  drag=x1,y1,x2,y2
+            "click" | "dclick" | "rclick" | "drag" => {
+                let n: Vec<f32> = arg.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+                let p = |i: usize| egui::pos2(n[i], n[i + 1]);
+                let button = |pos, pressed, b| egui::Event::PointerButton { pos, button: b, pressed, modifiers: egui::Modifiers::NONE };
+                let mv = |pos| egui::Event::PointerMoved(pos);
+                let b = if cmd == "rclick" { egui::PointerButton::Secondary } else { egui::PointerButton::Primary };
+                let none = egui::Modifiers::NONE;
+                if cmd == "drag" && n.len() == 4 {
+                    self.inject.push_back((vec![mv(p(0))], none));
+                    self.inject.push_back((vec![button(p(0), true, b)], none));
+                    for k in 1..=12 {
+                        let t = k as f32 / 12.0;
+                        self.inject.push_back((vec![mv(p(0) + (p(2) - p(0)) * t)], none));
+                    }
+                    self.inject.push_back((vec![mv(p(2))], none));
+                    self.inject.push_back((vec![button(p(2), false, b)], none));
+                } else if n.len() == 2 {
+                    let times = if cmd == "dclick" { 2 } else { 1 };
+                    self.inject.push_back((vec![mv(p(0))], none));
+                    for _ in 0..times {
+                        self.inject.push_back((vec![button(p(0), true, b)], none));
+                        self.inject.push_back((vec![button(p(0), false, b)], none));
+                    }
+                }
+                self.script_wait = Some(Instant::now() + Duration::from_millis(400));
+            }
+            // key=ctrl+a, key=delete, key=enter ...
+            "key" => {
+                let mut modifiers = egui::Modifiers::NONE;
+                let mut name = arg;
+                for part in arg.split('+') {
+                    match part.to_lowercase().as_str() {
+                        "ctrl" => modifiers = modifiers | egui::Modifiers::COMMAND,
+                        "shift" => modifiers = modifiers | egui::Modifiers::SHIFT,
+                        "alt" => modifiers = modifiers | egui::Modifiers::ALT,
+                        _ => name = part,
+                    }
+                }
+                if let Some(key) = egui::Key::from_name(name).or_else(|| egui::Key::from_name(&name.to_uppercase())) {
+                    let ev = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+                    self.inject.push_back((vec![ev(true)], modifiers));
+                    self.inject.push_back((vec![ev(false)], modifiers));
+                }
+                self.script_wait = Some(Instant::now() + Duration::from_millis(300));
+            }
+            "shot" => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(PathBuf::from(arg))));
+                // The image arrives a few frames later.
+                self.script_wait = Some(Instant::now() + Duration::from_millis(600));
+            }
+            "exit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            _ => {}
+        }
+        self.script.pop_front();
+        ctx.request_repaint_after(Duration::from_millis(50));
+    }
+
+    fn handle_screenshots(&mut self, ctx: &egui::Context) {
+        let shots: Vec<(Arc<egui::ColorImage>, PathBuf)> = ctx.input(|i| {
+            i.raw
+                .events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::Screenshot { image, user_data, .. } => {
+                        let path = user_data.data.as_ref()?.downcast_ref::<PathBuf>()?.clone();
+                        Some((image.clone(), path))
+                    }
+                    _ => None,
+                })
+                .collect()
+        });
+        for (image, path) in shots {
+            if let Err(e) = shot::save_png(&image, &path) {
+                eprintln!("screenshot failed: {e}");
+            }
+        }
+    }
+
+    fn make_folder(&mut self, side: Side, name: String) {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        match side {
+            Side::Local => {
+                let Some(dir) = self.local_dest(None) else { return };
+                match std::fs::create_dir(dir.join(&name)) {
+                    Ok(()) => self.reload(Side::Local),
+                    Err(e) => self.toast(format!("Couldn't create the folder: {e}"), true),
+                }
+            }
+            Side::Device => {
+                let (Some(conn), Some(parent)) = (&self.conn, self.device.crumbs.last()) else { return };
+                let _ = conn.session.browse.send(Cmd::Mkdir { parent_id: parent.key.clone(), name });
+            }
+        }
+    }
+}
+
+/// Crumbs for a local folder: `C:\Users\Me` -> `C:`, `Users`, `Me`.
+fn local_crumbs(path: &Path) -> Vec<Crumb> {
+    use std::path::Component;
+    let mut out = Vec::new();
+    let mut acc = PathBuf::new();
+    let mut prefix = String::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => {
+                acc.push(p.as_os_str());
+                prefix = p.as_os_str().to_string_lossy().into_owned();
+            }
+            Component::RootDir => {
+                acc.push("\\");
+                out.push(Crumb { key: acc.display().to_string(), name: prefix.clone() });
+            }
+            Component::Normal(n) => {
+                acc.push(n);
+                out.push(Crumb { key: acc.display().to_string(), name: n.to_string_lossy().into_owned() });
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+
+impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if let Some((events, modifiers)) = self.inject.pop_front() {
+            raw.events.extend(events);
+            raw.modifiers = modifiers;
+            ctx.request_repaint();
+        }
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.pump(ctx);
+        self.take_external_drops();
+        self.handle_screenshots(ctx);
+        self.run_script(ctx);
+        let pal = Pal::of(ctx);
+
+        egui::TopBottomPanel::top("top")
+            .frame(egui::Frame::new().fill(pal.window).inner_margin(egui::Margin { left: 14, right: 14, top: 10, bottom: 6 }))
+            .show(ctx, |ui| self.top_bar(ui));
+        egui::TopBottomPanel::bottom("transfers")
+            .frame(egui::Frame::new().fill(pal.window).inner_margin(egui::Margin { left: 14, right: 14, top: 4, bottom: 12 }))
+            .show(ctx, |ui| self.transfer_strip(ui));
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(pal.window).inner_margin(egui::Margin { left: 14, right: 14, top: 4, bottom: 6 }))
+            .show(ctx, |ui| self.panes(ui));
+
+        self.dialogs(ctx);
+        self.toasts_ui(ctx);
+        self.publish_zones(ctx);
+        self.drag_out_of_window(ctx);
+        self.tidy_drag_outs();
+        self.global_keys(ctx);
+
+        self.refresh_destinations();
+        if self.active_jobs() > 0 || !self.toasts.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(150));
+        }
+    }
+
+    fn on_exit(&mut self) {
+        self.settings.show_hidden = self.local.show_hidden;
+        self.settings.save();
+    }
+}
+
+impl App {
+    fn top_bar(&mut self, ui: &mut Ui) {
+        let pal = Pal::of(ui.ctx());
+        ui.horizontal(|ui| {
+            ui.set_height(36.0);
+            let name = self.conn.as_ref().map(|c| c.name.clone()).unwrap_or_else(|| "No device".into());
+            let glyph = if name.to_lowercase().contains("tab") { icon::DEVICE_TABLET } else { icon::DEVICE_MOBILE };
+            ui.label(egui::RichText::new(glyph).size(20.0).color(pal.text2));
+
+            // Device name; a menu when more than one device is connected.
+            if self.devices.len() > 1 {
+                let resp = ui.add(egui::Button::new(egui::RichText::new(format!("{name}  {}", icon::CARET_DOWN)).font(semibold(15.0))).frame(false));
+                let mut pick = None;
+                egui::Popup::menu(&resp).show(|ui| {
+                    for d in &self.devices {
+                        if ui.button(&d.name).clicked() {
+                            pick = Some(d.clone());
+                        }
+                    }
+                });
+                if let Some(slot) = pick {
+                    if self.active_jobs() > 0 {
+                        self.toast("Wait for the transfers to finish before switching devices", true);
+                    } else {
+                        let kind = self.preferred_kind(&slot);
+                        self.connect(slot, kind, ui.ctx());
+                    }
+                }
+            } else {
+                ui.label(egui::RichText::new(&name).font(semibold(15.0)).color(if self.conn.is_some() { pal.text } else { pal.muted }));
+            }
+            ui.add_space(6.0);
+
+            // Connection mode switch.
+            let slot = self.conn.as_ref().and_then(|c| self.devices.iter().find(|d| d.key == c.slot)).cloned();
+            if let (Some(conn_kind), Some(slot)) = (self.conn.as_ref().map(|c| c.kind), slot) {
+                let busy = self.active_jobs() > 0;
+                let mut switch = None;
+                for (kind, label, available, why) in [
+                    (Kind::Adb, format!("{} ADB", icon::LIGHTNING), slot.adb_ready(), adb_hint(&slot, self.adb_available)),
+                    (Kind::Mtp, "MTP".to_string(), slot.mtp.is_some(), "This device isn't in File transfer mode".to_string()),
+                ] {
+                    let on = conn_kind == kind;
+                    let (fill, color) = if on { (pal.accent_bg, pal.accent_text) } else { (pal.chip, if available { pal.text2 } else { pal.muted }) };
+                    let resp = theme::chip(ui, &label, fill, color);
+                    let tip = match kind {
+                        Kind::Adb if available => "Fast mode over USB debugging. Best for many small files.".to_string(),
+                        Kind::Mtp if available => "Standard File transfer mode. Works on every device; fast with big files.".to_string(),
+                        _ => why,
+                    };
+                    let resp = resp.on_hover_text(tip);
+                    if resp.clicked() && !on && available {
+                        if busy {
+                            self.toast("Wait for the transfers to finish before switching modes", true);
+                        } else {
+                            switch = Some(kind);
+                        }
+                    }
+                }
+                if let Some(kind) = switch {
+                    self.chosen_mode = Some((slot.key.clone(), kind));
+                    self.settings.prefer_adb = kind == Kind::Adb;
+                    self.connect(slot, kind, ui.ctx());
+                }
+            }
+
+            let status = match self.conn.as_ref().map(|c| &c.state) {
+                None if self.devices.is_empty() => (String::new(), pal.muted),
+                None => ("Not connected".into(), pal.muted),
+                Some(ConnState::Connecting) => ("Connecting…".into(), pal.muted),
+                Some(ConnState::Ready) => (String::new(), pal.muted),
+                Some(ConnState::Lost) => (format!("{}  Disconnected, waiting for the device", icon::PLUGS), pal.warning),
+                Some(ConnState::Failed(_)) => (format!("{}  Couldn't connect", icon::WARNING), pal.danger),
+            };
+            if !status.0.is_empty() {
+                ui.label(egui::RichText::new(status.0).size(SMALL).color(status.1));
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let gear = icon_button(ui, icon::GEAR, "Settings", true);
+                egui::Popup::from_toggle_button_response(&gear)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| self.settings_ui(ui));
+                if let Some((total, free)) = self.space {
+                    ui.add_space(8.0);
+                    let used = 1.0 - free as f32 / total.max(1) as f32;
+                    theme::progress_bar(ui, 80.0, used, if used > 0.9 { pal.danger } else { pal.accent });
+                    ui.label(egui::RichText::new(format!("{} free of {}", mtpx::human_size(free), mtpx::human_size(total))).size(SMALL).color(pal.text2));
+                }
+            });
+        });
+    }
+
+    fn settings_ui(&mut self, ui: &mut Ui) {
+        let pal = Pal::of(ui.ctx());
+        ui.set_width(300.0);
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new("When a file already exists").font(semibold(BODY)));
+        for c in Conflict::ALL {
+            if ui.radio(self.settings.conflict == c, c.label()).clicked() {
+                self.settings.conflict = c;
+                self.settings.save();
+            }
+        }
+        ui.add_space(8.0);
+        if ui.checkbox(&mut self.settings.verify, "Verify each copy by reading it back").changed() {
+            self.settings.save();
+        }
+        ui.label(egui::RichText::new("Sizes are always checked. Reading back compares every byte but takes about twice as long.").size(SMALL).color(pal.muted));
+        ui.add_space(6.0);
+        let mut hidden = self.local.show_hidden;
+        if ui.checkbox(&mut hidden, "Show hidden files").changed() {
+            self.local.show_hidden = hidden;
+            self.device.show_hidden = hidden;
+            self.local.rebuild_view();
+            self.device.rebuild_view();
+            self.settings.show_hidden = hidden;
+            self.settings.save();
+        }
+        if ui.checkbox(&mut self.settings.prefer_adb, "Use ADB when USB debugging is on").changed() {
+            self.chosen_mode = None;
+            self.settings.save();
+        }
+        ui.add_space(8.0);
+        ui.separator();
+        ui.label(egui::RichText::new("Shortcuts").font(semibold(SMALL)).color(pal.text2));
+        for (k, what) in [
+            ("Ctrl+Enter", "Copy selection to the other side"),
+            ("Space / Ctrl+A", "Check one / all"),
+            ("Tab", "Switch pane"),
+            ("Del · F2 · F5", "Delete · Rename · Refresh"),
+            ("Ctrl+F · Ctrl+L", "Filter · Type a path"),
+        ] {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(k).size(SMALL).color(pal.text));
+                ui.label(egui::RichText::new(what).size(SMALL).color(pal.muted));
+            });
+        }
+    }
+
+    fn panes(&mut self, ui: &mut Ui) {
+        let pal = Pal::of(ui.ctx());
+        let full = ui.available_rect_before_wrap();
+        let mid_w = 56.0;
+        let left_w = ((full.width() - mid_w) * self.settings.split).round();
+        let left = Rect::from_min_size(full.min, vec2(left_w, full.height()));
+        let mid = Rect::from_min_max(pos2(left.max.x, full.min.y), pos2(left.max.x + mid_w, full.max.y));
+        let right = Rect::from_min_max(pos2(mid.max.x, full.min.y), full.max);
+
+        let device_name = self.device_name();
+        let short = if device_name.chars().count() <= 16 { device_name.clone() } else { "device".to_string() };
+        let ready = self.ready();
+        let ext = self.drops.lock().unwrap().hover.clone();
+        let ext_for = |side: Side| ext.as_ref().filter(|(s, _)| *s == side).map(|(_, k)| k.clone());
+
+        let device_placeholder = self.device_placeholder();
+        let local_env = Env {
+            title_icon: icon::DESKTOP,
+            root_name: "This PC",
+            copy_label: format!("Copy to {short}"),
+            copy_to_right: true,
+            other_can_receive: ready && !self.device.crumbs.is_empty(),
+            can_receive: !self.local.crumbs.is_empty(),
+            can_modify: !self.local.crumbs.is_empty(),
+            active: self.active == Side::Local,
+            placeholder: None,
+            external_hover: ext_for(Side::Local),
+            empty_hint: "",
+        };
+        let device_env = Env {
+            title_icon: if device_name.to_lowercase().contains("tab") { icon::DEVICE_TABLET } else { icon::DEVICE_MOBILE },
+            root_name: &device_name,
+            copy_label: "Copy to PC".into(),
+            copy_to_right: false,
+            other_can_receive: !self.local.crumbs.is_empty(),
+            can_receive: ready && !self.device.crumbs.is_empty(),
+            can_modify: ready && !self.device.crumbs.is_empty(),
+            active: self.active == Side::Device,
+            placeholder: device_placeholder,
+            external_hover: ext_for(Side::Device),
+            empty_hint: "Drop files here to copy them to the device",
+        };
+
+        let mut local_ui = ui.new_child(egui::UiBuilder::new().max_rect(left));
+        let local_actions = self.local.ui(&mut local_ui, &local_env);
+        let mut device_ui = ui.new_child(egui::UiBuilder::new().max_rect(right));
+        let device_actions = self.device.ui(&mut device_ui, &device_env);
+
+        // Middle column: the two copy arrows; dragging it resizes the panes.
+        let drag = ui.interact(mid, ui.id().with("splitter"), Sense::drag());
+        if drag.dragged() {
+            if let Some(p) = drag.interact_pointer_pos() {
+                self.settings.split = ((p.x - full.min.x - mid_w / 2.0) / (full.width() - mid_w)).clamp(0.25, 0.75);
+            }
+        }
+        if drag.hovered() || drag.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+        let to_device = !self.local.selected.is_empty() && local_env.other_can_receive;
+        let to_pc = !self.device.selected.is_empty() && device_env.other_can_receive;
+        let c = mid.center();
+        if arrow_button(ui, pos2(c.x, c.y - 26.0), icon::ARROW_RIGHT, to_device, &format!("Copy checked items to {short}")).clicked() {
+            let rows = self.local.selected_rows();
+            self.copy(Side::Local, rows, None);
+        }
+        if arrow_button(ui, pos2(c.x, c.y + 26.0), icon::ARROW_LEFT, to_pc, "Copy checked items to this PC").clicked() {
+            let rows = self.device.selected_rows();
+            self.copy(Side::Device, rows, None);
+        }
+
+        // A floating label while dragging rows.
+        if let Some(payload) = egui::DragAndDrop::payload::<pane::DragRows>(ui.ctx()) {
+            if let Some(p) = ui.ctx().pointer_hover_pos() {
+                let n = payload.rows.len();
+                let text = if n == 1 { format!("Copy '{}'", payload.rows[0].name) } else { format!("Copy {n} items") };
+                let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("drag-label")));
+                let galley = painter.layout_no_wrap(text, font(SMALL), pal.on_accent);
+                let r = Rect::from_min_size(p + vec2(14.0, 10.0), galley.size() + vec2(18.0, 10.0));
+                painter.rect_filled(r, 12.0, pal.accent);
+                painter.galley(r.min + vec2(9.0, 5.0), galley, pal.on_accent);
+            }
+        }
+
+        for a in local_actions {
+            self.pane_action(Side::Local, a);
+        }
+        for a in device_actions {
+            self.pane_action(Side::Device, a);
+        }
+    }
+
+    fn device_placeholder(&self) -> Option<Placeholder> {
+        let hints = vec![
+            "Connect your phone or tablet with a USB cable and unlock it.".to_string(),
+            "When it asks what the USB connection is for, choose File transfer.".to_string(),
+            "For much faster copies of many small files, turn on USB debugging in Developer options.".to_string(),
+        ];
+        match self.conn.as_ref().map(|c| &c.state) {
+            None if self.devices.is_empty() => Some(Placeholder { icon: icon::USB, title: "No device connected".into(), lines: hints, busy: false }),
+            None => Some(Placeholder { icon: icon::USB, title: "Not connected".into(), lines: hints, busy: false }),
+            Some(ConnState::Connecting) => Some(Placeholder { icon: icon::USB, title: "Connecting…".into(), lines: Vec::new(), busy: true }),
+            Some(ConnState::Failed(e)) => Some(Placeholder {
+                icon: icon::WARNING,
+                title: "Couldn't connect to the device".into(),
+                lines: vec![e.clone(), "Unlock the device and check that File transfer is selected. It retries on its own.".into()],
+                busy: false,
+            }),
+            Some(ConnState::Lost) if self.device.rows().is_empty() => Some(Placeholder {
+                icon: icon::PLUGS,
+                title: "The device disconnected".into(),
+                lines: vec!["Plug it back in. Transfers pick up where they stopped.".into()],
+                busy: true,
+            }),
+            _ => None,
+        }
+    }
+
+    fn transfer_strip(&mut self, ui: &mut Ui) {
+        let pal = Pal::of(ui.ctx());
+        let width = ui.available_width();
+        egui::Frame::new()
+            .fill(pal.pane)
+            .stroke(Stroke::new(1.0, pal.border))
+            .corner_radius(10.0)
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(width - 26.0);
+                let running: Vec<u64> = self.jobs.iter().filter(|j| !j.done).map(|j| j.id).collect();
+                let main = running.first().copied().or_else(|| self.jobs.last().map(|j| j.id));
+                match main {
+                    None => {
+                        ui.horizontal(|ui| {
+                            ui.set_height(28.0);
+                            ui.label(egui::RichText::new(icon::INFO).color(pal.muted));
+                            ui.label(egui::RichText::new("Check files on either side, then press an arrow or drag them across. You can also drop files here from Explorer.").size(SMALL).color(pal.muted));
+                        });
+                    }
+                    Some(id) => {
+                        let queued = running.len().saturating_sub(1);
+                        let finished = self.jobs.iter().filter(|j| j.done).count();
+                        ui.horizontal(|ui| {
+                            self.job_row(ui, id, true);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let caret = if self.strip_open { icon::CARET_DOWN } else { icon::CARET_UP };
+                                if icon_button(ui, caret, if self.strip_open { "Hide transfers" } else { "Show all transfers" }, true).clicked() {
+                                    self.strip_open = !self.strip_open;
+                                }
+                                if queued > 0 {
+                                    theme::chip(ui, &format!("+{queued} queued"), pal.chip, pal.text2);
+                                }
+                                let _ = finished;
+                            });
+                        });
+                        if self.strip_open {
+                            ui.add_space(4.0);
+                            ui.separator();
+                            if self.jobs.iter().any(|j| j.done) {
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new("All transfers").font(semibold(SMALL)).color(pal.text2));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if ui.small_button("Clear finished").clicked() {
+                                            self.jobs.retain(|j| !j.done);
+                                        }
+                                    });
+                                });
+                            }
+                            egui::ScrollArea::vertical().max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
+                                let ids: Vec<u64> = self.jobs.iter().rev().map(|j| j.id).collect();
+                                for id in ids {
+                                    ui.horizontal(|ui| self.job_row(ui, id, false));
+                                    self.job_details(ui, id);
+                                    ui.add_space(2.0);
+                                }
+                            });
+                        }
+                    }
+                }
+            });
+    }
+
+    /// One transfer: direction icon, title, progress, numbers and controls.
+    fn job_row(&mut self, ui: &mut Ui, id: u64, primary: bool) {
+        let pal = Pal::of(ui.ctx());
+        let Some(j) = self.jobs.iter().find(|j| j.id == id) else { return };
+        let s = j.snap.lock().unwrap().clone();
+        let paused = j.control.paused();
+        let (glyph, color) = match (&j.spec, s.phase) {
+            (_, Phase::Done) if s.failed_files > 0 => (icon::WARNING, pal.warning),
+            (_, Phase::Done) => (icon::CHECK_CIRCLE, pal.success),
+            (_, Phase::Cancelled | Phase::Stopped) => (icon::X_CIRCLE, pal.muted),
+            (Spec::Upload { .. }, _) => (icon::ARROW_RIGHT, pal.accent),
+            (Spec::Download { .. }, _) => (icon::ARROW_LEFT, pal.accent),
+            (Spec::Delete { .. }, _) => (icon::TRASH, pal.accent),
+        };
+        ui.set_height(30.0);
+        ui.label(egui::RichText::new(glyph).size(17.0).color(color));
+        let title_w = if primary { 260.0 } else { 240.0 };
+        let (r, _) = ui.allocate_exact_size(vec2(title_w, 20.0), Sense::hover());
+        theme::clipped_text(ui, r, &j.title, semibold(BODY), pal.text, Align2::LEFT_CENTER);
+
+        let finished = s.phase.finished();
+        if finished {
+            let text = if s.summary.is_empty() { "Done".to_string() } else { s.summary.clone() };
+            let c = if s.failed_files > 0 { pal.warning } else { pal.text2 };
+            ui.label(egui::RichText::new(text).size(SMALL).color(c));
+        } else {
+            let bar_w = (ui.available_width() - 330.0).clamp(80.0, 420.0);
+            let bar_color = if paused || s.phase == Phase::WaitingForDevice { pal.muted } else { pal.accent };
+            theme::progress_bar(ui, bar_w, s.fraction(), bar_color);
+            let detail = match s.phase {
+                Phase::Queued => "Waiting for the transfer before it".to_string(),
+                Phase::Scanning => format!("Looking through folders… {} files found", s.total_files),
+                Phase::WaitingForDevice => "Waiting for the device to come back".to_string(),
+                Phase::Paused => "Paused".to_string(),
+                _ => {
+                    let done = s.copied_files + s.skipped_files + s.failed_files;
+                    let mut t = format!("{done}/{} · {:.1} MB/s", s.total_files, s.rate / 1e6);
+                    if let Some(eta) = s.eta() {
+                        t += &format!(" · {} left", mtpx::human_duration(eta));
+                    }
+                    t
+                }
+            };
+            ui.label(egui::RichText::new(detail).size(SMALL).color(pal.text2));
+        }
+
+        let pause_icon = if paused { icon::PLAY } else { icon::PAUSE };
+        if !finished {
+            if icon_button(ui, pause_icon, if paused { "Resume" } else { "Pause after the current file" }, true).clicked() {
+                if paused {
+                    j.control.resume();
+                } else {
+                    j.control.pause();
+                }
+            }
+            if icon_button(ui, icon::X, "Cancel", true).clicked() {
+                j.control.cancel();
+            }
+        } else {
+            let failed = s.failed_files > 0;
+            let has_problems = !s.problems.is_empty();
+            if failed && secondary_small(ui, "Retry failed") {
+                self.retry(id);
+                return;
+            }
+            if has_problems && primary && secondary_small(ui, "Details") {
+                self.strip_open = true;
+                if let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) {
+                    j.show_details = true;
+                }
+            }
+            if primary {
+                if icon_button(ui, icon::X, "Dismiss", true).clicked() {
+                    self.jobs.retain(|j| j.id != id);
+                }
+            }
+        }
+    }
+
+    fn job_details(&mut self, ui: &mut Ui, id: u64) {
+        let pal = Pal::of(ui.ctx());
+        let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) else { return };
+        let s = j.snap.lock().unwrap().clone();
+        if s.problems.is_empty() {
+            return;
+        }
+        let failed: Vec<_> = s.problems.iter().filter(|p| p.failed).collect();
+        let skipped = s.problems.len() - failed.len();
+        let label = match (failed.len(), skipped) {
+            (0, n) => format!("{n} skipped"),
+            (f, 0) => format!("{f} failed"),
+            (f, n) => format!("{f} failed, {n} skipped"),
+        };
+        let caret = if j.show_details { icon::CARET_DOWN } else { icon::CARET_RIGHT };
+        if ui.add(egui::Button::new(egui::RichText::new(format!("    {caret}  {label}")).size(SMALL).color(pal.text2)).frame(false)).clicked() {
+            j.show_details = !j.show_details;
+        }
+        if j.show_details {
+            for p in s.problems.iter().filter(|p| p.failed).chain(s.problems.iter().filter(|p| !p.failed)).take(300) {
+                ui.horizontal(|ui| {
+                    ui.add_space(30.0);
+                    let c = if p.failed { pal.danger } else { pal.muted };
+                    ui.label(egui::RichText::new(&p.path).size(SMALL).color(pal.text));
+                    ui.label(egui::RichText::new(&p.message).size(SMALL).color(c));
+                });
+            }
+        }
+    }
+
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        let pal = Pal::of(ctx);
+        let Some(dialog) = &mut self.dialog else { return };
+        let mut close = false;
+        let mut confirm = false;
+        let modal = egui::Modal::new(egui::Id::new("dialog")).frame(
+            egui::Frame::new().fill(pal.pane).corner_radius(12.0).inner_margin(egui::Margin::same(20)).stroke(Stroke::new(1.0, pal.border)),
+        );
+        let resp = modal.show(ctx, |ui| {
+            ui.set_width(380.0);
+            let title = if matches!(dialog, Dialog::NewFolder { .. }) { "New folder" } else { "Rename" };
+            match dialog {
+                Dialog::NewFolder { name, .. } | Dialog::Rename { name, .. } => {
+                    ui.label(egui::RichText::new(title).font(semibold(16.0)));
+                    ui.add_space(8.0);
+                    let edit = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY).margin(vec2(8.0, 6.0)));
+                    if !edit.has_focus() && ui.memory(|m| m.focused().is_none()) {
+                        edit.request_focus();
+                    }
+                    if ui.input(|i| i.key_pressed(Key::Enter)) {
+                        confirm = true;
+                    }
+                }
+                Dialog::Delete { side, rows } => {
+                    let what = match rows.as_slice() {
+                        [one] => format!("'{}'", one.name),
+                        many => format!("{} items", many.len()),
+                    };
+                    let (title, body) = match side {
+                        Side::Device => (format!("Delete {what} from the device?"), "This can't be undone. Folders are deleted with everything in them."),
+                        Side::Local => (format!("Move {what} to the Recycle Bin?"), "You can restore them from the Recycle Bin."),
+                    };
+                    ui.label(egui::RichText::new(title).font(semibold(16.0)));
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(body).color(pal.text2));
+                    for r in rows.iter().take(5) {
+                        ui.label(egui::RichText::new(format!("{}  {}", r.icon, r.name)).size(SMALL).color(pal.text2));
+                    }
+                    if rows.len() > 5 {
+                        ui.label(egui::RichText::new(format!("and {} more", rows.len() - 5)).size(SMALL).color(pal.muted));
+                    }
+                }
+            }
+            ui.add_space(14.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let label = match dialog {
+                    Dialog::NewFolder { .. } => "Create",
+                    Dialog::Rename { .. } => "Rename",
+                    Dialog::Delete { side: Side::Device, .. } => "Delete",
+                    Dialog::Delete { .. } => "Move to Recycle Bin",
+                };
+                if theme::primary_button(ui, label, true).clicked() {
+                    confirm = true;
+                }
+                if theme::secondary_button(ui, "Cancel", true).clicked() {
+                    close = true;
+                }
+            });
+        });
+        if resp.should_close() {
+            close = true;
+        }
+        if confirm {
+            let dialog = self.dialog.take().unwrap();
+            self.apply_dialog(dialog);
+        } else if close {
+            self.dialog = None;
+        }
+    }
+
+    fn apply_dialog(&mut self, dialog: Dialog) {
+        match dialog {
+            Dialog::NewFolder { side, name } => self.make_folder(side, name),
+            Dialog::Rename { side, row, name } => {
+                let name = name.trim().to_string();
+                if name.is_empty() || name == row.name {
+                    return;
+                }
+                if name.contains(['/', '\\']) || (side == Side::Local && name.contains(['<', '>', ':', '"', '|', '?', '*'])) {
+                    self.toast("That name has characters that aren't allowed", true);
+                    return;
+                }
+                match side {
+                    Side::Local => {
+                        let Some(old) = row.path.clone() else { return };
+                        let new = old.with_file_name(&name);
+                        match std::fs::rename(&old, &new) {
+                            Ok(()) => self.reload(Side::Local),
+                            Err(e) => self.toast(format!("Couldn't rename: {e}"), true),
+                        }
+                    }
+                    Side::Device => {
+                        let (Some(conn), Some(entry)) = (&self.conn, row.entry.clone()) else { return };
+                        let _ = conn.session.browse.send(Cmd::Rename { entry, name });
+                    }
+                }
+            }
+            Dialog::Delete { side, rows } => match side {
+                Side::Device => {
+                    let targets: Vec<RemoteItem> = rows.iter().filter_map(|r| self.remote_item(r)).collect();
+                    self.start_job(Spec::Delete { targets }, self.options(), None, None);
+                }
+                Side::Local => {
+                    let paths: Vec<PathBuf> = rows.iter().filter_map(|r| r.path.clone()).collect();
+                    match local::recycle(&paths) {
+                        Ok(()) => self.toast(format!("Moved {} to the Recycle Bin", if paths.len() == 1 { "1 item".into() } else { format!("{} items", paths.len()) }), false),
+                        Err(e) => self.toast(e, true),
+                    }
+                    self.reload(Side::Local);
+                }
+            },
+        }
+    }
+
+    fn toasts_ui(&mut self, ctx: &egui::Context) {
+        self.toasts.retain(|t| t.at.elapsed() < Duration::from_secs(if t.error { 7 } else { 4 }));
+        if self.toasts.is_empty() {
+            return;
+        }
+        let pal = Pal::of(ctx);
+        egui::Area::new(egui::Id::new("toasts"))
+            .anchor(Align2::RIGHT_BOTTOM, vec2(-22.0, -86.0))
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .show(ctx, |ui| {
+                for t in &self.toasts {
+                    egui::Frame::new()
+                        .fill(pal.pane)
+                        .stroke(Stroke::new(1.0, if t.error { pal.danger } else { pal.border }))
+                        .corner_radius(8.0)
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.set_max_width(380.0);
+                            ui.horizontal(|ui| {
+                                let (g, c) = if t.error { (icon::WARNING, pal.danger) } else { (icon::CHECK_CIRCLE, pal.success) };
+                                ui.label(egui::RichText::new(g).color(c));
+                                ui.add(egui::Label::new(egui::RichText::new(&t.text).color(pal.text)).wrap());
+                            });
+                        });
+                    ui.add_space(6.0);
+                }
+            });
+    }
+
+    /// Tell the OLE drop target where drops can land.
+    fn publish_zones(&mut self, ctx: &egui::Context) {
+        let can_receive = self.ready() && !self.device.crumbs.is_empty();
+        let ready = self.ready();
+        let mut zones: Vec<dnd::Zone> = Vec::new();
+        for (rect, key) in &self.device.zones {
+            let accepts = if key.is_some() { ready } else { can_receive };
+            zones.push(dnd::Zone { rect: *rect, side: Side::Device, key: key.clone(), accepts });
+        }
+        // Dropping onto the device pane's header or footer means "the open folder".
+        zones.push(dnd::Zone { rect: self.device.rect, side: Side::Device, key: None, accepts: can_receive });
+        let mut s = self.drops.lock().unwrap();
+        s.zones = zones;
+        s.pixels_per_point = ctx.pixels_per_point();
+    }
+
+    fn global_keys(&mut self, ctx: &egui::Context) {
+        if self.dialog.is_some() || ctx.wants_keyboard_input() {
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Tab)) {
+            self.active = if self.active == Side::Local { Side::Device } else { Side::Local };
+        }
+        let mut actions = Vec::new();
+        let device_name = self.device_name();
+        let ready = self.ready();
+        let env = match self.active {
+            Side::Local => Env {
+                title_icon: icon::DESKTOP,
+                root_name: "This PC",
+                copy_label: String::new(),
+                copy_to_right: true,
+                other_can_receive: ready && !self.device.crumbs.is_empty(),
+                can_receive: !self.local.crumbs.is_empty(),
+                can_modify: !self.local.crumbs.is_empty(),
+                active: true,
+                placeholder: None,
+                external_hover: None,
+                empty_hint: "",
+            },
+            Side::Device => Env {
+                title_icon: icon::DEVICE_TABLET,
+                root_name: &device_name,
+                copy_label: String::new(),
+                copy_to_right: false,
+                other_can_receive: !self.local.crumbs.is_empty(),
+                can_receive: ready && !self.device.crumbs.is_empty(),
+                can_modify: ready && !self.device.crumbs.is_empty(),
+                active: true,
+                placeholder: self.device_placeholder(),
+                external_hover: None,
+                empty_hint: "",
+            },
+        };
+        match self.active {
+            Side::Local => self.local.keyboard(ctx, &env, &mut actions),
+            Side::Device => self.device.keyboard(ctx, &env, &mut actions),
+        }
+        let side = self.active;
+        for a in actions {
+            self.pane_action(side, a);
+        }
+    }
+}
+
+impl App {
+    /// A row drag that leaves the window becomes a Windows drag, so files can be dropped
+    /// on the desktop, in Explorer or in other apps.
+    fn drag_out_of_window(&mut self, ctx: &egui::Context) {
+        let Some(payload) = egui::DragAndDrop::payload::<pane::DragRows>(ctx) else { return };
+        let outside = ctx.input(|i| {
+            let rect = i.screen_rect().shrink(2.0);
+            i.pointer.primary_down() && i.pointer.latest_pos().is_none_or(|p| !rect.contains(p))
+        });
+        if !outside {
+            return;
+        }
+        egui::DragAndDrop::clear_payload(ctx);
+        let rows = payload.rows.clone();
+        let result = match payload.from {
+            // PC files already exist: hand over their paths as they are.
+            Side::Local => {
+                let files: Vec<PathBuf> = rows.iter().filter_map(|r| r.path.clone()).collect();
+                let done = Arc::new(Mutex::new(Snapshot { phase: Phase::Done, ..Default::default() }));
+                dragout::run(files, done).map(|_| ())
+            }
+            Side::Device => match self.stage_drag(rows) {
+                Some((files, snap, temp, job)) => dragout::run(files, snap).map(|(effect, state)| {
+                    let dropped = effect.0 != 0 && state.dropping.load(std::sync::atomic::Ordering::SeqCst);
+                    if !dropped {
+                        // Cancelled: stop copying.
+                        if let Some(j) = self.jobs.iter().find(|j| j.id == job) {
+                            j.control.cancel();
+                        }
+                    }
+                    self.drag_outs.push((state, temp, job));
+                }),
+                None => Ok(()),
+            },
+        };
+        if let Err(e) = result {
+            self.toast(format!("Couldn't start dragging: {e:#}"), true);
+        }
+        // Windows kept the button-up for itself; tell egui the drag is over.
+        let pos = ctx.input(|i| i.pointer.latest_pos()).unwrap_or_default();
+        let release = egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        self.inject.push_back((vec![release, egui::Event::PointerGone], egui::Modifiers::NONE));
+        ctx.request_repaint();
+    }
+
+    /// Start copying device rows into a fresh staging folder for a drag out of the window.
+    /// Returns the staged top-level paths, the copy's progress, the folder and the job ID.
+    fn stage_drag(&mut self, rows: Vec<Row>) -> Option<(Vec<PathBuf>, Arc<Mutex<Snapshot>>, PathBuf, u64)> {
+        let sources: Vec<RemoteItem> = rows.iter().filter_map(|r| self.remote_item(r)).collect();
+        if sources.is_empty() {
+            return None;
+        }
+        let temp = std::env::temp_dir().join("mtpx-drag").join(format!("{}-{}", std::process::id(), self.next_job));
+        if std::fs::create_dir_all(&temp).is_err() {
+            return None;
+        }
+        // Placeholders so drop targets that look before the drop see real paths.
+        let mut files = Vec::new();
+        for s in &sources {
+            let p = temp.join(mtpx::transfer::local_name(&s.entry.name));
+            let _ = if s.entry.is_dir { std::fs::create_dir_all(&p) } else { std::fs::File::create(&p).map(|_| ()) };
+            files.push(p);
+        }
+        let opts = Options { conflict: Conflict::Replace, ..self.options() };
+        self.next_urgent = true;
+        let job = self.start_job(Spec::Download { sources, dest: temp.clone() }, opts, None, None)?;
+        let view = self.jobs.iter_mut().find(|j| j.id == job)?;
+        view.title = match rows.as_slice() {
+            [one] => format!("Copy '{}' for drag and drop", one.name),
+            many => format!("Copy {} items for drag and drop", many.len()),
+        };
+        view.staging = true;
+        Some((files, view.snap.clone(), temp, job))
+    }
+
+    /// Delete staging folders once the copy is done and the drop target has taken the files.
+    fn tidy_drag_outs(&mut self) {
+        let jobs = &self.jobs;
+        self.drag_outs.retain(|(state, temp, job)| {
+            let copy_done = jobs.iter().find(|j| j.id == *job).is_none_or(|j| j.done);
+            let started = state.async_started.load(std::sync::atomic::Ordering::SeqCst);
+            let taken = !started || state.async_done.load(std::sync::atomic::Ordering::SeqCst);
+            if copy_done && taken {
+                let _ = std::fs::remove_dir_all(temp);
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
+
+impl App {
+    /// While files are arriving in a folder that is on screen, show them as they land.
+    fn refresh_destinations(&mut self) {
+        if self.live_refresh.elapsed() < Duration::from_millis(2000) {
+            return;
+        }
+        self.live_refresh = Instant::now();
+        let local_here = self.local.crumbs.last().map(|c| PathBuf::from(&c.key));
+        let device_here = self.device.crumbs.last().map(|c| c.key.clone());
+        let (mut local, mut device) = (false, false);
+        for j in self.jobs.iter().filter(|j| !j.done && !j.staging) {
+            if j.snap.lock().unwrap().phase != Phase::Copying {
+                continue;
+            }
+            match &j.spec {
+                Spec::Download { dest, .. } => local |= local_here.as_ref() == Some(dest),
+                Spec::Upload { dest, .. } => device |= device_here.as_ref() == Some(&dest.id),
+                Spec::Delete { .. } => {}
+            }
+        }
+        if local && !self.local.loading {
+            self.reload(Side::Local);
+        }
+        if device && !self.device.loading {
+            self.reload(Side::Device);
+        }
+    }
+}
+
+fn adb_hint(slot: &DeviceSlot, adb_available: bool) -> String {
+    match &slot.adb {
+        Some(a) if a.state == "unauthorized" => "Unlock the device and allow USB debugging for this computer".into(),
+        Some(a) => format!("USB debugging is {} right now", a.state),
+        None if !adb_available => "Fast mode needs Android platform-tools (adb) installed".into(),
+        None => "Turn on USB debugging in Developer options for fast mode".into(),
+    }
+}
+
+fn secondary_small(ui: &mut Ui, label: &str) -> bool {
+    theme::secondary_button(ui, label, true).clicked()
+}
+
+/// Round arrow button in the middle column.
+fn arrow_button(ui: &mut Ui, center: egui::Pos2, glyph: &str, enabled: bool, tip: &str) -> egui::Response {
+    let pal = Pal::of(ui.ctx());
+    let rect = Rect::from_center_size(center, vec2(40.0, 40.0));
+    let resp = ui.interact(rect, ui.id().with(("arrow", glyph)), if enabled { Sense::click() } else { Sense::hover() });
+    let (fill, color, stroke) = if enabled {
+        let f = if resp.hovered() { pal.accent.gamma_multiply(0.9) } else { pal.accent };
+        (f, pal.on_accent, Stroke::NONE)
+    } else {
+        (pal.pane, pal.border_strong, Stroke::new(1.0, pal.border))
+    };
+    ui.painter().circle(center, 19.0, fill, stroke);
+    ui.painter().text(center, Align2::CENTER_CENTER, glyph, font(18.0), color);
+    let _ = StrokeKind::Inside;
+    let _ = Color32::TRANSPARENT;
+    resp.on_hover_text(tip)
+}

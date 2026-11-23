@@ -1,0 +1,52 @@
+[package]
+name = "mtpx"
+version = "0.1.0"
+edition = "2024"
+description = "Fast, reliable file transfer between Windows and Android devices, over MTP or ADB"
+
+[lib]
+name = "mtpx"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mtpx"
+path = "src/bin/cli.rs"
+
+[[bin]]
+name = "mtpx-gui"
+path = "src/gui/main.rs"
+
+[dependencies]
+anyhow = "1.0.104"
+# eframe/egui 0.32 and rfd 0.15 are the newest that build on Rust 1.91.
+# wgpu rather than glow: the OpenGL renderer drew a blank white window on an
+# RTX 5080. eframe's wgpu feature enables no backend itself, hence the wgpu line.
+eframe = { version = "0.32", default-features = false, features = ["wgpu", "default_fonts"] }
+egui_extras = "0.32"
+rfd = "0.15"
+wgpu = { version = "25", default-features = false, features = ["dx12", "vulkan"] }
+raw-window-handle = "0.6"
+windows-core = "0.62"
+windows = { version = "0.62", features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_PortableDevices",
+    "Win32_Devices_Properties",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_Marshal",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_SystemServices",
+    "Win32_System_Time",
+    "Win32_System_Variant",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = 3

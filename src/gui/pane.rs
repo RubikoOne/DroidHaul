@@ -1,0 +1,1160 @@
+//! One file browser pane, used for both the PC and the device: a path bar, a sortable list
+//! with checkboxes, and a footer with the selection summary and actions.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::time::{Instant, SystemTime};
+
+use eframe::egui::{
+    self, Align2, Color32, CursorIcon, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
+};
+use mtpx::backend::Entry;
+
+use crate::theme::{self, BODY, Pal, SMALL, clipped_text, font, icon, icon_button, paint_checkbox, semibold};
+
+pub const ROW_H: f32 = 30.0;
+const HEADER_H: f32 = 44.0;
+const COLUMNS_H: f32 = 28.0;
+const FOOTER_H: f32 = 48.0;
+const CHECK_X: f32 = 20.0;
+const ICON_X: f32 = 44.0;
+const NAME_X: f32 = 66.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Side {
+    Local,
+    Device,
+}
+
+#[derive(Clone, Debug)]
+pub struct Row {
+    /// Unique within the folder: a local path or a device object ID.
+    pub key: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+    pub hidden: bool,
+    pub icon: &'static str,
+    /// Shown instead of size and date (free space for drives and storages).
+    pub note: String,
+    pub entry: Option<Entry>,
+    pub path: Option<PathBuf>,
+}
+
+impl Row {
+    pub fn from_entry(e: Entry) -> Row {
+        Row {
+            key: e.id.clone(),
+            name: e.name.clone(),
+            is_dir: e.is_dir,
+            size: e.size,
+            modified: e.modified,
+            hidden: e.name.starts_with('.'),
+            icon: theme::file_icon(&e.name, e.is_dir),
+            note: String::new(),
+            entry: Some(e),
+            path: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Crumb {
+    pub key: String,
+    pub name: String,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SortBy {
+    Name,
+    Size,
+    Modified,
+}
+
+/// What is being dragged between the panes.
+#[derive(Clone)]
+pub struct DragRows {
+    pub from: Side,
+    pub rows: Vec<Row>,
+}
+
+pub enum Action {
+    Navigate(Vec<Crumb>),
+    Back,
+    Forward,
+    Up,
+    Refresh,
+    Open(Row),
+    Copy(Vec<Row>),
+    Delete(Vec<Row>),
+    Rename(Row),
+    NewFolder,
+    Reveal(Row),
+    DropHere { rows: Vec<Row>, into: Option<Row> },
+    Focus,
+    TypedPath(String),
+}
+
+pub struct Placeholder {
+    pub icon: &'static str,
+    pub title: String,
+    pub lines: Vec<String>,
+    pub busy: bool,
+}
+
+pub struct Env<'a> {
+    pub title_icon: &'static str,
+    pub root_name: &'a str,
+    pub copy_label: String,
+    pub copy_to_right: bool,
+    pub other_can_receive: bool,
+    pub can_receive: bool,
+    pub can_modify: bool,
+    pub active: bool,
+    pub placeholder: Option<Placeholder>,
+    /// An Explorer drag over this pane: `Some(None)` over the list, `Some(Some(key))` over a folder.
+    pub external_hover: Option<Option<String>>,
+    pub empty_hint: &'a str,
+}
+
+pub struct Pane {
+    pub side: Side,
+    pub crumbs: Vec<Crumb>,
+    rows: Vec<Row>,
+    view: Vec<usize>,
+    pub selected: HashSet<String>,
+    cursor: Option<usize>,
+    anchor: Option<usize>,
+    sort: SortBy,
+    ascending: bool,
+    filter: String,
+    filter_open: bool,
+    focus_filter: bool,
+    pub show_hidden: bool,
+    pub loading: bool,
+    loading_since: Instant,
+    pub error: Option<String>,
+    back: Vec<Vec<Crumb>>,
+    forward: Vec<Vec<Crumb>>,
+    pub req: u64,
+    scroll_to_cursor: bool,
+    scroll_offset: f32,
+    view_height: f32,
+    path_edit: Option<String>,
+    /// Folder rows and the list area as drop targets, from the last frame.
+    pub zones: Vec<(Rect, Option<String>)>,
+    pub rect: Rect,
+}
+
+impl Pane {
+    pub fn new(side: Side) -> Pane {
+        Pane {
+            side,
+            crumbs: Vec::new(),
+            rows: Vec::new(),
+            view: Vec::new(),
+            selected: HashSet::new(),
+            cursor: None,
+            anchor: None,
+            sort: SortBy::Name,
+            ascending: true,
+            filter: String::new(),
+            filter_open: false,
+            focus_filter: false,
+            show_hidden: false,
+            loading: false,
+            loading_since: Instant::now(),
+            error: None,
+            back: Vec::new(),
+            forward: Vec::new(),
+            req: 0,
+            scroll_to_cursor: false,
+            scroll_offset: 0.0,
+            view_height: 0.0,
+            path_edit: None,
+            zones: Vec::new(),
+            rect: Rect::NOTHING,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // State changes driven by the app
+
+    /// Start showing `crumbs`. Returns the request number the listing must answer to.
+    pub fn go(&mut self, crumbs: Vec<Crumb>, remember: bool) -> u64 {
+        if remember && crumbs != self.crumbs {
+            self.back.push(std::mem::replace(&mut self.crumbs, crumbs));
+            self.forward.clear();
+        } else {
+            self.crumbs = crumbs;
+        }
+        self.rows.clear();
+        self.view.clear();
+        self.selected.clear();
+        self.cursor = None;
+        self.anchor = None;
+        self.filter.clear();
+        self.filter_open = false;
+        self.scroll_offset = 0.0;
+        self.reload()
+    }
+
+    /// Ask for the current folder again, keeping rows and selection meanwhile.
+    pub fn reload(&mut self) -> u64 {
+        self.loading = true;
+        self.loading_since = Instant::now();
+        self.error = None;
+        self.req += 1;
+        self.req
+    }
+
+    pub fn take_back(&mut self) -> Option<Vec<Crumb>> {
+        let prev = self.back.pop()?;
+        self.forward.push(std::mem::replace(&mut self.crumbs, prev.clone()));
+        Some(prev)
+    }
+
+    pub fn take_forward(&mut self) -> Option<Vec<Crumb>> {
+        let next = self.forward.pop()?;
+        self.back.push(std::mem::replace(&mut self.crumbs, next.clone()));
+        Some(next)
+    }
+
+    pub fn clear_history(&mut self) {
+        self.back.clear();
+        self.forward.clear();
+    }
+
+    pub fn set_rows(&mut self, rows: Vec<Row>) {
+        let cursor_key = self.cursor.and_then(|i| self.view.get(i)).map(|&i| self.rows[i].key.clone());
+        self.rows = rows;
+        let keys: HashSet<&str> = self.rows.iter().map(|r| r.key.as_str()).collect();
+        self.selected.retain(|k| keys.contains(k.as_str()));
+        self.loading = false;
+        self.error = None;
+        self.rebuild_view();
+        self.cursor = cursor_key.and_then(|k| self.view.iter().position(|&i| self.rows[i].key == k));
+    }
+
+    pub fn set_error(&mut self, error: String) {
+        self.loading = false;
+        self.error = Some(error);
+        self.rows.clear();
+        self.view.clear();
+    }
+
+    pub fn rows_mut(&mut self) -> &mut Vec<Row> {
+        &mut self.rows
+    }
+
+    pub fn rows(&self) -> &[Row] {
+        &self.rows
+    }
+
+    pub fn selected_rows(&self) -> Vec<Row> {
+        self.view.iter().map(|&i| &self.rows[i]).filter(|r| self.selected.contains(&r.key)).cloned().collect()
+    }
+
+    pub fn rebuild_view(&mut self) {
+        let needle = self.filter.trim().to_lowercase();
+        let mut view: Vec<usize> = (0..self.rows.len())
+            .filter(|&i| {
+                let r = &self.rows[i];
+                (self.show_hidden || !r.hidden) && (needle.is_empty() || matches_filter(&r.name.to_lowercase(), &needle))
+            })
+            .collect();
+        let rows = &self.rows;
+        let (sort, asc) = (self.sort, self.ascending);
+        // Start pages ("This PC", the device's storages) keep their own order.
+        let keep_order = self.crumbs.is_empty() && sort == SortBy::Name && asc;
+        view.sort_by(|&a, &b| {
+            if keep_order {
+                return a.cmp(&b);
+            }
+            let (a, b) = (&rows[a], &rows[b]);
+            b.is_dir.cmp(&a.is_dir).then_with(|| {
+                let ord = match sort {
+                    SortBy::Name => natural_cmp(&a.name, &b.name),
+                    SortBy::Size => a.size.cmp(&b.size).then_with(|| natural_cmp(&a.name, &b.name)),
+                    SortBy::Modified => a.modified.cmp(&b.modified).then_with(|| natural_cmp(&a.name, &b.name)),
+                };
+                if asc { ord } else { ord.reverse() }
+            })
+        });
+        // Hidden or filtered rows stay out of the selection, so nothing invisible gets copied.
+        let visible: HashSet<&str> = view.iter().map(|&i| rows[i].key.as_str()).collect();
+        self.selected.retain(|k| visible.contains(k.as_str()));
+        self.view = view;
+        if self.cursor.is_some_and(|c| c >= self.view.len()) {
+            self.cursor = self.view.len().checked_sub(1);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Drawing
+
+    pub fn ui(&mut self, ui: &mut Ui, env: &Env) -> Vec<Action> {
+        let mut actions = Vec::new();
+        let pal = Pal::of(ui.ctx());
+        let outer = ui.available_rect_before_wrap();
+        self.rect = outer;
+        let incoming = self.incoming_drag(ui.ctx());
+        let hover_target = self.hover_target(ui, env, incoming.is_some());
+
+        let border = if hover_target.is_some() {
+            Stroke::new(1.5, pal.accent)
+        } else if env.active {
+            Stroke::new(1.0, pal.border_strong)
+        } else {
+            Stroke::new(1.0, pal.border)
+        };
+        ui.painter().rect_filled(outer, 10.0, pal.pane);
+
+        let header = Rect::from_min_size(outer.min, vec2(outer.width(), HEADER_H));
+        let footer = Rect::from_min_max(pos2(outer.min.x, outer.max.y - FOOTER_H), outer.max);
+        let body = Rect::from_min_max(pos2(outer.min.x, header.max.y), pos2(outer.max.x, footer.min.y));
+
+        self.header_ui(ui, header, env, &mut actions);
+        ui.painter().hline(outer.x_range(), header.max.y, Stroke::new(1.0, pal.border));
+        ui.painter().hline(outer.x_range(), footer.min.y, Stroke::new(1.0, pal.border));
+
+        self.zones.clear();
+        if let Some(ph) = &env.placeholder {
+            placeholder_ui(ui, body, ph);
+        } else {
+            let columns = Rect::from_min_size(body.min, vec2(body.width(), COLUMNS_H));
+            let list = Rect::from_min_max(pos2(body.min.x, columns.max.y), body.max);
+            self.columns_ui(ui, columns, &mut actions);
+            ui.painter().hline(body.x_range(), columns.max.y, Stroke::new(1.0, pal.border));
+            self.list_ui(ui, list, env, hover_target.as_ref(), &mut actions);
+            self.zones.push((list, None));
+        }
+        self.footer_ui(ui, footer, env, &mut actions);
+        ui.painter().rect_stroke(outer, 10.0, border, StrokeKind::Inside);
+
+        // Finish an internal drag that ends over this pane.
+        if let (Some(rows), Some(target)) = (incoming, hover_target) {
+            if ui.input(|i| i.pointer.any_released()) {
+                let into = target.and_then(|k| self.rows.iter().find(|r| r.key == k).cloned());
+                actions.push(Action::DropHere { rows, into });
+                egui::DragAndDrop::clear_payload(ui.ctx());
+            }
+        }
+        // Clicking anywhere in the pane makes it the active one.
+        if ui.input(|i| i.pointer.any_pressed()) && ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| outer.contains(p)) {
+            actions.push(Action::Focus);
+        }
+        actions
+    }
+
+    /// Rows being dragged here from the other pane.
+    fn incoming_drag(&self, ctx: &egui::Context) -> Option<Vec<Row>> {
+        let payload = egui::DragAndDrop::payload::<DragRows>(ctx)?;
+        (payload.from != self.side).then(|| payload.rows.clone())
+    }
+
+    /// Where a drag would land: `Some(None)` = the open folder, `Some(Some(key))` = a folder row.
+    fn hover_target(&self, ui: &Ui, env: &Env, internal: bool) -> Option<Option<String>> {
+        if let Some(t) = &env.external_hover {
+            return Some(t.clone());
+        }
+        if !internal || env.placeholder.is_some() {
+            return None;
+        }
+        let pos = ui.input(|i| i.pointer.hover_pos())?;
+        if !self.rect.contains(pos) {
+            return None;
+        }
+        for (rect, key) in &self.zones {
+            if key.is_some() && rect.contains(pos) {
+                return Some(key.clone());
+            }
+        }
+        env.can_receive.then_some(None)
+    }
+
+    fn header_ui(&mut self, ui: &mut Ui, rect: Rect, env: &Env, actions: &mut Vec<Action>) {
+        let pal = Pal::of(ui.ctx());
+        let inner = rect.shrink2(vec2(10.0, 8.0));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        let ui = &mut child;
+        ui.spacing_mut().item_spacing.x = 2.0;
+
+        if icon_button(ui, icon::ARROW_LEFT, "Back (Alt+Left)", !self.back.is_empty()).clicked() {
+            actions.push(Action::Back);
+        }
+        if icon_button(ui, icon::ARROW_UP, "Up one level (Backspace)", !self.crumbs.is_empty()).clicked() {
+            actions.push(Action::Up);
+        }
+        ui.add_space(4.0);
+
+        // Right-hand tools first, so the path gets whatever width is left.
+        let tools_w = if self.filter_open { 220.0 } else { 64.0 };
+        let path_w = (ui.available_width() - tools_w).max(60.0);
+        let (path_rect, path_resp) = ui.allocate_exact_size(vec2(path_w, 28.0), Sense::click());
+        if let Some(text) = &mut self.path_edit {
+            let mut path_ui = ui.new_child(egui::UiBuilder::new().max_rect(path_rect));
+            let edit = path_ui.add(
+                egui::TextEdit::singleline(text).desired_width(path_rect.width()).font(font(BODY)).margin(vec2(8.0, 5.0)),
+            );
+            edit.request_focus();
+            if ui.input(|i| i.key_pressed(Key::Enter)) {
+                actions.push(Action::TypedPath(text.clone()));
+                self.path_edit = None;
+            } else if ui.input(|i| i.key_pressed(Key::Escape)) || edit.lost_focus() {
+                self.path_edit = None;
+            }
+        } else {
+            self.crumbs_ui(ui, path_rect, env, actions);
+            if path_resp.double_clicked() || (path_resp.clicked() && ui.input(|i| i.modifiers.is_none())) {
+                // Clicking the empty part of the path bar switches to typing a path.
+                let clicked_on_crumb = ui.ctx().memory(|m| m.data.get_temp::<bool>(egui::Id::new(("crumb-hit", self.side as u8))).unwrap_or(false));
+                if !clicked_on_crumb {
+                    self.path_edit = Some(self.path_text(env));
+                }
+            }
+            if path_resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::Text);
+            }
+        }
+
+        if self.filter_open {
+            let edit = ui.add(
+                egui::TextEdit::singleline(&mut self.filter)
+                    .hint_text("Filter, e.g. *.jpg")
+                    .desired_width(150.0)
+                    .margin(vec2(8.0, 5.0)),
+            );
+            if self.focus_filter {
+                edit.request_focus();
+                self.focus_filter = false;
+            }
+            if edit.changed() {
+                self.rebuild_view();
+            }
+            if edit.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                self.filter.clear();
+                self.filter_open = false;
+                self.rebuild_view();
+            }
+        }
+        let filter_icon = if self.filter_open { icon::X } else { icon::MAGNIFYING_GLASS };
+        if icon_button(ui, filter_icon, if self.filter_open { "Clear filter" } else { "Filter (Ctrl+F)" }, true).clicked() {
+            if self.filter_open {
+                self.filter.clear();
+                self.filter_open = false;
+                self.rebuild_view();
+            } else {
+                self.filter_open = true;
+                self.focus_filter = true;
+            }
+        }
+        let spin = self.loading && !self.rows.is_empty();
+        if spin {
+            let (r, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
+            egui::Spinner::new().size(14.0).color(pal.muted).paint_at(ui, Rect::from_center_size(r.center(), vec2(14.0, 14.0)));
+        } else if icon_button(ui, icon::ARROW_CLOCKWISE, "Refresh (F5)", true).clicked() {
+            actions.push(Action::Refresh);
+        }
+    }
+
+    fn path_text(&self, env: &Env) -> String {
+        match self.side {
+            Side::Local => self.crumbs.last().map(|c| c.key.clone()).unwrap_or_default(),
+            Side::Device => {
+                let names: Vec<&str> = self.crumbs.iter().map(|c| c.name.as_str()).collect();
+                if names.is_empty() { env.root_name.to_string() } else { names.join("/") }
+            }
+        }
+    }
+
+    fn crumbs_ui(&mut self, ui: &mut Ui, rect: Rect, env: &Env, actions: &mut Vec<Action>) {
+        let pal = Pal::of(ui.ctx());
+        let sep = 18.0;
+        let measure = |t: &str, f: egui::FontId| ui.painter().layout_no_wrap(t.to_owned(), f, pal.text).size().x;
+        let mut items: Vec<(Option<usize>, String)> = vec![(None, env.root_name.to_string())];
+        items.extend(self.crumbs.iter().enumerate().map(|(i, c)| (Some(i), c.name.clone())));
+        let last = items.len() - 1;
+        let width = |i: usize, s: &str| measure(s, if i == last { semibold(BODY) } else { font(BODY) }) + 10.0;
+
+        // Drop crumbs after the root until the rest fits; "…" stands in for them.
+        let mut first_shown = 1;
+        let total = |from: usize| -> f32 {
+            let mut w = 22.0 + width(0, &items[0].1);
+            if from > 1 {
+                w += sep + measure("…", font(BODY)) + 10.0;
+            }
+            for (i, it) in items.iter().enumerate().skip(from) {
+                w += sep + width(i, &it.1);
+            }
+            w
+        };
+        while first_shown < last && total(first_shown) > rect.width() {
+            first_shown += 1;
+        }
+
+        let hit_id = egui::Id::new(("crumb-hit", self.side as u8));
+        let mut any_hit = false;
+        let mut x = rect.min.x + 4.0;
+        let y = rect.center().y;
+        ui.painter().text(pos2(x + 8.0, y), Align2::CENTER_CENTER, env.title_icon, font(16.0), pal.text2);
+        x += 22.0;
+        let mut draw = |i: usize, label: &str, target: Option<Vec<Crumb>>, x: &mut f32| {
+            let is_last = i == last;
+            let f = if is_last { semibold(BODY) } else { font(BODY) };
+            let w = (measure(label, f.clone()) + 10.0).min(rect.max.x - *x).max(0.0);
+            let r = Rect::from_min_size(pos2(*x, rect.min.y + 2.0), vec2(w, rect.height() - 4.0));
+            let resp = ui.interact(r, ui.id().with(("crumb", i)), Sense::click());
+            if resp.hovered() && !is_last {
+                ui.painter().rect_filled(r, 5.0, pal.hover);
+                any_hit = true;
+            }
+            let color = if is_last { pal.text } else { pal.text2 };
+            clipped_text(ui, r.shrink2(vec2(5.0, 0.0)), label, f, color, Align2::LEFT_CENTER);
+            if resp.clicked() {
+                any_hit = true;
+                if let Some(t) = target {
+                    if !is_last {
+                        actions.push(Action::Navigate(t));
+                    }
+                }
+            }
+            *x += w;
+        };
+        draw(0, &items[0].1, Some(Vec::new()), &mut x);
+        if first_shown > 1 {
+            ui.painter().text(pos2(x + sep / 2.0, y), Align2::CENTER_CENTER, icon::CARET_RIGHT, font(11.0), pal.muted);
+            x += sep;
+            let target = self.crumbs[..first_shown - 1].to_vec();
+            draw(first_shown - 1, "…", Some(target), &mut x);
+        }
+        for i in first_shown..=last {
+            if x >= rect.max.x - 8.0 {
+                break;
+            }
+            ui.painter().text(pos2(x + sep / 2.0, y), Align2::CENTER_CENTER, icon::CARET_RIGHT, font(11.0), pal.muted);
+            x += sep;
+            let target = self.crumbs[..i].to_vec();
+            let label = items[i].1.clone();
+            draw(i, &label, Some(target), &mut x);
+        }
+        ui.ctx().memory_mut(|m| m.data.insert_temp(hit_id, any_hit));
+    }
+
+    fn columns_ui(&mut self, ui: &mut Ui, rect: Rect, _actions: &mut Vec<Action>) {
+        let pal = Pal::of(ui.ctx());
+        let cols = Columns::new(rect);
+        // Select-all checkbox.
+        let n_sel = self.selected.len();
+        let state = if n_sel == 0 { 0 } else if n_sel >= self.view.len() && !self.view.is_empty() { 1 } else { 2 };
+        let cb_rect = Rect::from_center_size(pos2(rect.min.x + CHECK_X, rect.center().y), vec2(24.0, 24.0));
+        let cb = ui.interact(cb_rect, ui.id().with("select-all"), Sense::click());
+        paint_checkbox(ui, cb_rect.center(), state, cb.hovered());
+        if cb.on_hover_text("Select all (Ctrl+A)").clicked() {
+            if state == 1 {
+                self.selected.clear();
+            } else {
+                self.selected = self.view.iter().map(|&i| self.rows[i].key.clone()).collect();
+            }
+        }
+
+        let mut header = |r: Rect, label: &str, by: SortBy, right: bool| {
+            let resp = ui.interact(r, ui.id().with(("col", label)), Sense::click());
+            let active = self.sort == by;
+            let color = if active || resp.hovered() { pal.text } else { pal.muted };
+            let align = if right { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
+            let text_rect = ui.painter().text(
+                if right { pos2(r.max.x, r.center().y) } else { pos2(r.min.x, r.center().y) },
+                align,
+                label,
+                font(SMALL),
+                color,
+            );
+            if active {
+                let glyph = if self.ascending { icon::CARET_UP } else { icon::CARET_DOWN };
+                let x = if right { text_rect.min.x - 8.0 } else { text_rect.max.x + 8.0 };
+                ui.painter().text(pos2(x, r.center().y), Align2::CENTER_CENTER, glyph, font(10.0), color);
+            }
+            if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                if self.sort == by {
+                    self.ascending = !self.ascending;
+                } else {
+                    self.sort = by;
+                    self.ascending = by == SortBy::Name;
+                }
+                self.rebuild_view();
+            }
+        };
+        header(cols.name.with_min_x(rect.min.x + NAME_X), "Name", SortBy::Name, false);
+        header(cols.size, "Size", SortBy::Size, true);
+        if let Some(date) = cols.date {
+            header(date, "Modified", SortBy::Modified, false);
+        }
+    }
+
+    fn list_ui(&mut self, ui: &mut Ui, rect: Rect, env: &Env, hover: Option<&Option<String>>, actions: &mut Vec<Action>) {
+        let pal = Pal::of(ui.ctx());
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+        child.set_clip_rect(rect.intersect(ui.clip_rect()));
+        let ui = &mut child;
+
+        if self.view.is_empty() {
+            // Background still takes right-clicks and drops.
+            let bg = ui.interact(rect, ui.id().with("empty-bg"), Sense::click());
+            let (glyph, title, line) = if self.loading {
+                let waiting = self.loading_since.elapsed().as_secs_f32() > 1.5 && self.side == Side::Device;
+                (None, if waiting { "Waiting for the device…" } else { "Loading…" }.to_string(), String::new())
+            } else if let Some(err) = &self.error {
+                (Some(icon::WARNING), "Can't open this folder".to_string(), err.clone())
+            } else if !self.rows.is_empty() {
+                (Some(icon::MAGNIFYING_GLASS), "Nothing matches the filter".to_string(), String::new())
+            } else {
+                (Some(icon::FOLDER), "This folder is empty".to_string(), env.empty_hint.to_string())
+            };
+            let c = rect.center() - vec2(0.0, 30.0);
+            match glyph {
+                Some(g) => {
+                    ui.painter().text(c, Align2::CENTER_CENTER, g, font(28.0), pal.muted);
+                }
+                None => egui::Spinner::new().size(22.0).color(pal.muted).paint_at(ui, Rect::from_center_size(c, vec2(22.0, 22.0))),
+            }
+            ui.painter().text(c + vec2(0.0, 30.0), Align2::CENTER_CENTER, title, semibold(BODY), pal.text2);
+            if !line.is_empty() {
+                let r = Rect::from_center_size(c + vec2(0.0, 52.0), vec2(rect.width() - 40.0, 20.0));
+                clipped_text(ui, r, &line, font(SMALL), pal.muted, Align2::CENTER_CENTER);
+            }
+            if self.error.is_some() && !self.loading {
+                let r = Rect::from_center_size(c + vec2(0.0, 84.0), vec2(90.0, 28.0));
+                let mut b = ui.new_child(egui::UiBuilder::new().max_rect(r));
+                if theme::secondary_button(&mut b, "Try again", true).clicked() {
+                    actions.push(Action::Refresh);
+                }
+            }
+            if hover == Some(&None) {
+                ui.painter().rect_filled(rect.shrink(6.0), 8.0, pal.accent_bg.gamma_multiply(0.6));
+            }
+            bg.context_menu(|ui| self.background_menu(ui, env, actions));
+            return;
+        }
+
+        let cols = Columns::new(rect);
+        let mut clicked: Option<(usize, bool)> = None; // (view index, on checkbox)
+        let mut double: Option<usize> = None;
+        let mut drag_from: Option<usize> = None;
+        let mut menu_for: Option<usize> = None;
+        let mut menu_resp: Option<egui::Response> = None;
+
+        let total = self.view.len();
+        let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt(("list", self.side as u8));
+        if self.scroll_to_cursor {
+            if let Some(c) = self.cursor {
+                let top = c as f32 * ROW_H;
+                let mut off = self.scroll_offset;
+                if top < off {
+                    off = top;
+                } else if top + ROW_H > off + self.view_height {
+                    off = top + ROW_H - self.view_height;
+                }
+                scroll = scroll.vertical_scroll_offset(off.max(0.0));
+            }
+            self.scroll_to_cursor = false;
+        }
+        let selected = &self.selected;
+        let rows = &self.rows;
+        let view = &self.view;
+        let cursor = self.cursor;
+        let mut zones = Vec::new();
+        let output = scroll.show_rows(ui, ROW_H, total, |ui, range| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for vi in range {
+                let row = &rows[view[vi]];
+                let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click_and_drag());
+                let is_sel = selected.contains(&row.key);
+                let drop_here = row.is_dir && hover == Some(&Some(row.key.clone()));
+                let bg = if drop_here {
+                    pal.accent_bg
+                } else if is_sel {
+                    pal.accent_bg
+                } else if resp.hovered() {
+                    pal.hover
+                } else {
+                    Color32::TRANSPARENT
+                };
+                let band = r.shrink2(vec2(6.0, 1.0));
+                if bg != Color32::TRANSPARENT {
+                    ui.painter().rect_filled(band, 6.0, bg);
+                }
+                if drop_here {
+                    ui.painter().rect_stroke(band, 6.0, Stroke::new(1.5, pal.accent), StrokeKind::Inside);
+                } else if env.active && cursor == Some(vi) && !is_sel {
+                    ui.painter().rect_stroke(band, 6.0, Stroke::new(1.0, pal.border_strong), StrokeKind::Inside);
+                }
+                let y = r.center().y;
+                let cb_hit = Rect::from_center_size(pos2(r.min.x + CHECK_X, y), vec2(28.0, ROW_H));
+                let over_cb = resp.hover_pos().is_some_and(|p| cb_hit.contains(p));
+                if is_sel || resp.hovered() || !selected.is_empty() {
+                    paint_checkbox(ui, pos2(r.min.x + CHECK_X, y), is_sel as u8, over_cb);
+                }
+                let icon_color = if row.is_dir && row.icon == icon::FOLDER { pal.folder } else { pal.text2 };
+                ui.painter().text(pos2(r.min.x + ICON_X, y), Align2::CENTER_CENTER, row.icon, font(17.0), icon_color);
+                let text_color = if is_sel { pal.accent_text } else if row.hidden { pal.muted } else { pal.text };
+                let name_rect = Rect::from_min_max(pos2(r.min.x + NAME_X, r.min.y), pos2(cols.name.max.x - 8.0, r.max.y));
+                clipped_text(ui, name_rect, &row.name, font(BODY), text_color, Align2::LEFT_CENTER);
+                if !row.note.is_empty() {
+                    let note_rect = Rect::from_min_max(pos2(cols.size.min.x - 120.0, r.min.y), pos2(cols.date.map(|d| d.max.x).unwrap_or(cols.size.max.x), r.max.y));
+                    clipped_text(ui, note_rect, &row.note, font(SMALL), pal.muted, Align2::RIGHT_CENTER);
+                } else {
+                    if !row.is_dir {
+                        let size_rect = Rect::from_min_max(pos2(cols.size.min.x, r.min.y), pos2(cols.size.max.x, r.max.y));
+                        clipped_text(ui, size_rect, &mtpx::human_size(row.size), font(SMALL), pal.muted, Align2::RIGHT_CENTER);
+                    }
+                    if let Some(date) = cols.date {
+                        let date_rect = Rect::from_min_max(pos2(date.min.x, r.min.y), pos2(date.max.x, r.max.y));
+                        let text = mtpx::transfer::modified_string(row.modified);
+                        clipped_text(ui, date_rect, &text, font(SMALL), pal.muted, Align2::LEFT_CENTER);
+                    }
+                }
+                if row.is_dir {
+                    zones.push((r, Some(row.key.clone())));
+                }
+                if resp.double_clicked() {
+                    double = Some(vi);
+                } else if resp.clicked() {
+                    clicked = Some((vi, over_cb));
+                }
+                if resp.drag_started() {
+                    drag_from = Some(vi);
+                }
+                if resp.secondary_clicked() {
+                    menu_for = Some(vi);
+                }
+                if resp.context_menu_opened() || resp.secondary_clicked() {
+                    menu_resp = Some(resp.clone());
+                }
+            }
+            // Space below the last row: clicks clear the selection, right-click offers folder actions.
+            let rest = ui.available_rect_before_wrap();
+            if rest.height() > 2.0 {
+                let bg = ui.allocate_rect(rest, Sense::click());
+                if bg.clicked() {
+                    clicked = Some((usize::MAX, false));
+                }
+                bg.context_menu(|ui| {
+                    if ui.button(format!("{}  New folder", icon::FOLDER_PLUS)).clicked() {
+                        actions.push(Action::NewFolder);
+                        ui.close();
+                    }
+                    if ui.button(format!("{}  Refresh", icon::ARROW_CLOCKWISE)).clicked() {
+                        actions.push(Action::Refresh);
+                        ui.close();
+                    }
+                });
+            }
+        });
+        self.zones = zones;
+        self.scroll_offset = output.state.offset.y;
+        self.view_height = output.inner_rect.height();
+
+        if hover == Some(&None) {
+            ui.painter().rect_stroke(rect.shrink(3.0), 8.0, Stroke::new(1.5, pal.accent.gamma_multiply(0.5)), StrokeKind::Inside);
+        }
+
+        let modifiers = ui.input(|i| i.modifiers);
+        if let Some(vi) = double {
+            let row = self.rows[self.view[vi]].clone();
+            if row.is_dir {
+                let mut crumbs = self.crumbs.clone();
+                crumbs.push(Crumb { key: row.key.clone(), name: row.name.clone() });
+                actions.push(Action::Navigate(crumbs));
+            } else {
+                actions.push(Action::Open(row));
+            }
+        } else if let Some((vi, on_checkbox)) = clicked {
+            if vi == usize::MAX {
+                if modifiers.is_none() {
+                    self.selected.clear();
+                }
+            } else {
+                self.click(vi, if on_checkbox { Modifiers::COMMAND } else { modifiers });
+            }
+        }
+        if let Some(vi) = menu_for {
+            let key = &self.rows[self.view[vi]].key;
+            if !self.selected.contains(key) {
+                self.click(vi, Modifiers::NONE);
+            }
+        }
+        if let Some(resp) = menu_resp {
+            resp.context_menu(|ui| self.row_menu(ui, env, actions));
+        }
+        if let Some(vi) = drag_from {
+            let key = self.rows[self.view[vi]].key.clone();
+            if !self.selected.contains(&key) {
+                self.click(vi, Modifiers::NONE);
+            }
+            let rows = self.selected_rows();
+            if !rows.is_empty() {
+                egui::DragAndDrop::set_payload(ui.ctx(), DragRows { from: self.side, rows });
+            }
+        }
+    }
+
+    fn row_menu(&mut self, ui: &mut Ui, env: &Env, actions: &mut Vec<Action>) {
+        let rows = self.selected_rows();
+        let n = rows.len();
+        if n == 1 {
+            let label = if rows[0].is_dir { "Open" } else { "Open file" };
+            if ui.button(format!("{}  {label}", icon::ARROW_SQUARE_OUT)).clicked() {
+                let row = rows[0].clone();
+                if row.is_dir {
+                    let mut crumbs = self.crumbs.clone();
+                    crumbs.push(Crumb { key: row.key.clone(), name: row.name.clone() });
+                    actions.push(Action::Navigate(crumbs));
+                } else {
+                    actions.push(Action::Open(row));
+                }
+                ui.close();
+            }
+        }
+        let arrow = if env.copy_to_right { icon::ARROW_RIGHT } else { icon::ARROW_LEFT };
+        if ui.add_enabled(env.other_can_receive, egui::Button::new(format!("{arrow}  {}", env.copy_label))).clicked() {
+            actions.push(Action::Copy(rows.clone()));
+            ui.close();
+        }
+        ui.separator();
+        if ui.add_enabled(n == 1 && env.can_modify, egui::Button::new(format!("{}  Rename", icon::PENCIL))).clicked() {
+            actions.push(Action::Rename(rows[0].clone()));
+            ui.close();
+        }
+        if ui.add_enabled(env.can_modify, egui::Button::new(format!("{}  Delete", icon::TRASH))).clicked() {
+            actions.push(Action::Delete(rows.clone()));
+            ui.close();
+        }
+        if self.side == Side::Local && n == 1 {
+            if ui.button(format!("{}  Show in Explorer", icon::FOLDER)).clicked() {
+                actions.push(Action::Reveal(rows[0].clone()));
+                ui.close();
+            }
+        }
+        ui.separator();
+        if ui.add_enabled(env.can_modify, egui::Button::new(format!("{}  New folder", icon::FOLDER_PLUS))).clicked() {
+            actions.push(Action::NewFolder);
+            ui.close();
+        }
+    }
+
+    fn background_menu(&mut self, ui: &mut Ui, env: &Env, actions: &mut Vec<Action>) {
+        if ui.add_enabled(env.can_modify, egui::Button::new(format!("{}  New folder", icon::FOLDER_PLUS))).clicked() {
+            actions.push(Action::NewFolder);
+            ui.close();
+        }
+        if ui.button(format!("{}  Refresh", icon::ARROW_CLOCKWISE)).clicked() {
+            actions.push(Action::Refresh);
+            ui.close();
+        }
+    }
+
+    fn footer_ui(&mut self, ui: &mut Ui, rect: Rect, env: &Env, actions: &mut Vec<Action>) {
+        let pal = Pal::of(ui.ctx());
+        let inner = rect.shrink2(vec2(12.0, 10.0));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        let ui = &mut child;
+        let sel = self.selected_rows();
+        let summary = if env.placeholder.is_some() {
+            String::new()
+        } else if sel.is_empty() {
+            let n = self.view.len();
+            let mut s = if n == 1 { "1 item".to_string() } else { format!("{n} items") };
+            if !self.filter.trim().is_empty() {
+                s += " (filtered)";
+            }
+            s
+        } else {
+            let files: u64 = sel.iter().filter(|r| !r.is_dir).map(|r| r.size).sum();
+            let folders = sel.iter().filter(|r| r.is_dir).count();
+            let mut s = format!("{} selected", sel.len());
+            if files > 0 {
+                s += &format!(" · {}", mtpx::human_size(files));
+            }
+            if folders > 0 && folders < sel.len() {
+                s += &format!(" · {folders} folder{}", if folders == 1 { "" } else { "s" });
+            }
+            s
+        };
+        ui.label(egui::RichText::new(summary).color(pal.text2).size(SMALL));
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let can_copy = !sel.is_empty() && env.other_can_receive;
+            let arrow = if env.copy_to_right { icon::ARROW_RIGHT } else { icon::ARROW_LEFT };
+            let label = if env.copy_to_right { format!("{}  {arrow}", env.copy_label) } else { format!("{arrow}  {}", env.copy_label) };
+            let resp = theme::primary_button(ui, &label, can_copy);
+            let tip = if sel.is_empty() {
+                "Select files first (click the checkboxes)".to_string()
+            } else if !env.other_can_receive {
+                "Open a folder on the other side first".to_string()
+            } else {
+                format!("{} (Ctrl+Enter)", env.copy_label)
+            };
+            if resp.on_hover_text(tip).clicked() && can_copy {
+                actions.push(Action::Copy(sel.clone()));
+            }
+            ui.add_space(6.0);
+            let one = sel.len() == 1;
+            if icon_button(ui, icon::TRASH, "Delete (Del)", env.can_modify && !sel.is_empty()).clicked() {
+                actions.push(Action::Delete(sel.clone()));
+            }
+            if icon_button(ui, icon::PENCIL, "Rename (F2)", env.can_modify && one).clicked() {
+                actions.push(Action::Rename(sel[0].clone()));
+            }
+            if icon_button(ui, icon::FOLDER_PLUS, "New folder (Ctrl+Shift+N)", env.can_modify).clicked() {
+                actions.push(Action::NewFolder);
+            }
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // Mouse and keyboard selection
+
+    fn click(&mut self, vi: usize, m: Modifiers) {
+        let key = self.rows[self.view[vi]].key.clone();
+        if m.shift {
+            let anchor = self.anchor.unwrap_or(vi);
+            if !m.command {
+                self.selected.clear();
+            }
+            for i in anchor.min(vi)..=anchor.max(vi) {
+                self.selected.insert(self.rows[self.view[i]].key.clone());
+            }
+        } else if m.command {
+            if !self.selected.remove(&key) {
+                self.selected.insert(key);
+            }
+            self.anchor = Some(vi);
+        } else {
+            self.selected.clear();
+            self.selected.insert(key);
+            self.anchor = Some(vi);
+        }
+        self.cursor = Some(vi);
+    }
+
+    /// Keyboard handling for the active pane, when no text field has focus.
+    pub fn keyboard(&mut self, ctx: &egui::Context, env: &Env, actions: &mut Vec<Action>) {
+        if env.placeholder.is_some() || self.path_edit.is_some() {
+            return;
+        }
+        let (m, keys) = ctx.input(|i| {
+            let keys: Vec<Key> = [
+                Key::ArrowDown,
+                Key::ArrowUp,
+                Key::Home,
+                Key::End,
+                Key::PageDown,
+                Key::PageUp,
+                Key::Enter,
+                Key::Space,
+                Key::Backspace,
+                Key::Delete,
+                Key::F2,
+                Key::F5,
+                Key::Escape,
+                Key::A,
+                Key::F,
+                Key::N,
+                Key::L,
+                Key::ArrowLeft,
+                Key::ArrowRight,
+            ]
+            .into_iter()
+            .filter(|k| i.key_pressed(*k))
+            .collect();
+            (i.modifiers, keys)
+        });
+        let n = self.view.len();
+        let page = ((self.view_height / ROW_H) as usize).max(1);
+        for key in keys {
+            let mut moved = None;
+            match key {
+                Key::ArrowDown if n > 0 => moved = Some(self.cursor.map(|c| (c + 1).min(n - 1)).unwrap_or(0)),
+                Key::ArrowUp if n > 0 => moved = Some(self.cursor.map(|c| c.saturating_sub(1)).unwrap_or(0)),
+                Key::Home if n > 0 => moved = Some(0),
+                Key::End if n > 0 => moved = Some(n - 1),
+                Key::PageDown if n > 0 => moved = Some(self.cursor.map(|c| (c + page).min(n - 1)).unwrap_or(0)),
+                Key::PageUp if n > 0 => moved = Some(self.cursor.map(|c| c.saturating_sub(page)).unwrap_or(0)),
+                Key::Space => {
+                    if let Some(c) = self.cursor {
+                        let key = self.rows[self.view[c]].key.clone();
+                        if !self.selected.remove(&key) {
+                            self.selected.insert(key);
+                        }
+                        self.anchor = Some(c);
+                    }
+                }
+                Key::Enter if m.command => {
+                    let rows = self.selected_rows();
+                    if !rows.is_empty() && env.other_can_receive {
+                        actions.push(Action::Copy(rows));
+                    }
+                }
+                Key::Enter => {
+                    if let Some(c) = self.cursor {
+                        let row = self.rows[self.view[c]].clone();
+                        if row.is_dir {
+                            let mut crumbs = self.crumbs.clone();
+                            crumbs.push(Crumb { key: row.key.clone(), name: row.name.clone() });
+                            actions.push(Action::Navigate(crumbs));
+                        } else {
+                            actions.push(Action::Open(row));
+                        }
+                    }
+                }
+                Key::Backspace => actions.push(Action::Up),
+                Key::ArrowLeft if m.alt => actions.push(Action::Back),
+                Key::ArrowRight if m.alt => actions.push(Action::Forward),
+                Key::ArrowUp if m.alt => actions.push(Action::Up),
+                Key::Delete => {
+                    let rows = self.selected_rows();
+                    if !rows.is_empty() && env.can_modify {
+                        actions.push(Action::Delete(rows));
+                    }
+                }
+                Key::F2 => {
+                    let rows = self.selected_rows();
+                    if rows.len() == 1 && env.can_modify {
+                        actions.push(Action::Rename(rows[0].clone()));
+                    }
+                }
+                Key::F5 => actions.push(Action::Refresh),
+                Key::Escape => self.selected.clear(),
+                Key::A if m.command => self.selected = self.view.iter().map(|&i| self.rows[i].key.clone()).collect(),
+                Key::F if m.command => {
+                    self.filter_open = true;
+                    self.focus_filter = true;
+                }
+                Key::N if m.command && m.shift && env.can_modify => actions.push(Action::NewFolder),
+                Key::L if m.command => self.path_edit = Some(self.path_text(env)),
+                _ => {}
+            }
+            if m.alt {
+                continue;
+            }
+            if let Some(to) = moved {
+                if m.shift {
+                    let anchor = self.anchor.unwrap_or(self.cursor.unwrap_or(to));
+                    self.anchor = Some(anchor);
+                    self.selected.clear();
+                    for i in anchor.min(to)..=anchor.max(to) {
+                        self.selected.insert(self.rows[self.view[i]].key.clone());
+                    }
+                } else if !m.command {
+                    self.selected.clear();
+                    self.selected.insert(self.rows[self.view[to]].key.clone());
+                    self.anchor = Some(to);
+                }
+                self.cursor = Some(to);
+                self.scroll_to_cursor = true;
+            }
+        }
+    }
+}
+
+/// Column layout for a list of the given width.
+struct Columns {
+    name: Rect,
+    size: Rect,
+    date: Option<Rect>,
+}
+
+impl Columns {
+    fn new(r: Rect) -> Columns {
+        let show_date = r.width() > 430.0;
+        let date_w = if show_date { 130.0 } else { 0.0 };
+        let size_w = 76.0;
+        let right = r.max.x - 14.0;
+        let date = show_date.then(|| Rect::from_min_max(pos2(right - date_w, r.min.y), pos2(right, r.max.y)));
+        let size_max = if show_date { right - date_w - 16.0 } else { right };
+        let size = Rect::from_min_max(pos2(size_max - size_w, r.min.y), pos2(size_max, r.max.y));
+        let name = Rect::from_min_max(r.min, pos2(size.min.x, r.max.y));
+        Columns { name, size, date }
+    }
+}
+
+fn placeholder_ui(ui: &mut Ui, rect: Rect, ph: &Placeholder) {
+    let pal = Pal::of(ui.ctx());
+    let width = (rect.width() - 48.0).min(360.0);
+    let mut y = rect.center().y - 30.0 - ph.lines.len() as f32 * 10.0;
+    let cx = rect.center().x;
+    if ph.busy {
+        egui::Spinner::new().size(26.0).color(pal.muted).paint_at(ui, Rect::from_center_size(pos2(cx, y), vec2(26.0, 26.0)));
+    } else {
+        ui.painter().text(pos2(cx, y), Align2::CENTER_CENTER, ph.icon, font(34.0), pal.muted);
+    }
+    y += 36.0;
+    ui.painter().text(pos2(cx, y), Align2::CENTER_CENTER, &ph.title, semibold(15.0), pal.text);
+    y += 26.0;
+    for line in &ph.lines {
+        let galley = ui.painter().layout(line.clone(), font(BODY), pal.text2, width);
+        let pos = Pos2::new(cx - galley.size().x / 2.0, y);
+        let h = galley.size().y;
+        ui.painter().galley(pos, galley, pal.text2);
+        y += h + 6.0;
+    }
+}
+
+/// Case-insensitive substring match, or a glob when the filter contains `*` or `?`.
+fn matches_filter(name: &str, filter: &str) -> bool {
+    if !filter.contains(['*', '?']) {
+        return name.contains(filter);
+    }
+    fn glob(p: &[char], s: &[char]) -> bool {
+        match (p.first(), s.first()) {
+            (None, None) => true,
+            (Some('*'), _) => glob(&p[1..], s) || (!s.is_empty() && glob(p, &s[1..])),
+            (Some('?'), Some(_)) => glob(&p[1..], &s[1..]),
+            (Some(a), Some(b)) if a == b => glob(&p[1..], &s[1..]),
+            _ => false,
+        }
+    }
+    let p: Vec<char> = filter.chars().collect();
+    let s: Vec<char> = name.chars().collect();
+    filter.split_whitespace().count() > 0 && glob(&p, &s)
+}
+
+/// Name order that puts `img2` before `img10`.
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let (a, b) = (a.to_lowercase(), b.to_lowercase());
+    let (mut x, mut y) = (a.chars().peekable(), b.chars().peekable());
+    loop {
+        match (x.peek().copied(), y.peek().copied()) {
+            (None, None) => return a.cmp(&b),
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(c), Some(d)) if c.is_ascii_digit() && d.is_ascii_digit() => {
+                let mut na = String::new();
+                while let Some(c) = x.peek().copied().filter(char::is_ascii_digit) {
+                    na.push(c);
+                    x.next();
+                }
+                let mut nb = String::new();
+                while let Some(d) = y.peek().copied().filter(char::is_ascii_digit) {
+                    nb.push(d);
+                    y.next();
+                }
+                let (ta, tb) = (na.trim_start_matches('0'), nb.trim_start_matches('0'));
+                let ord = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            (Some(c), Some(d)) => {
+                if c != d {
+                    return c.cmp(&d);
+                }
+                x.next();
+                y.next();
+            }
+        }
+    }
+}
