@@ -10,13 +10,14 @@ mod pane;
 mod settings;
 mod shot;
 mod theme;
+mod update;
 mod worker;
 
-/// Debug log to stderr when MTPX_DEBUG is set.
+/// Debug log to stderr when DROIDCOPY_DEBUG is set.
 #[macro_export]
 macro_rules! dlog {
     ($($t:tt)*) => {
-        if std::env::var_os("MTPX_DEBUG").is_some() {
+        if std::env::var_os("DROIDCOPY_DEBUG").is_some() {
             eprintln!("[{:?}] {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() % 100000, format!($($t)*));
         }
     };
@@ -29,8 +30,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, Color32, Key, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
-use mtpx::backend::Kind;
-use mtpx::transfer::{Conflict, Control, Job, Options, Phase, RemoteDir, RemoteItem, Snapshot, Spec};
+use droidcopy::backend::Kind;
+use droidcopy::transfer::{Conflict, Control, Job, Options, Phase, RemoteDir, RemoteItem, Snapshot, Spec};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use pane::{Action, Crumb, Env, Pane, Placeholder, Row, Side};
@@ -39,16 +40,22 @@ use theme::{BODY, Pal, SMALL, font, icon, icon_button, semibold};
 use worker::{Cmd, DeviceSlot, Msg, Session, Target};
 
 fn main() -> eframe::Result {
+    update::handle_installer_hooks();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("MTP Transfer")
+            .with_title("DroidCopy")
+            .with_icon(egui::IconData {
+                rgba: include_bytes!("../../assets/icon-64.rgba").to_vec(),
+                width: 64,
+                height: 64,
+            })
             .with_inner_size([1200.0, 760.0])
             .with_min_inner_size([780.0, 480.0])
             // Makes winit initialise OLE; our own drop target then replaces winit's.
             .with_drag_and_drop(true),
         ..Default::default()
     };
-    eframe::run_native("MTP Transfer", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    eframe::run_native("DroidCopy", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
 }
 
 // ---------------------------------------------------------------------------
@@ -133,6 +140,7 @@ struct App {
     script_wait: Option<Instant>,
     /// Synthetic input for scripted tests, one batch per frame.
     inject: VecDeque<(Vec<egui::Event>, egui::Modifiers)>,
+    updater: update::Updater,
 }
 
 impl App {
@@ -174,11 +182,15 @@ impl App {
             drag_outs: Vec::new(),
             next_urgent: false,
             live_refresh: Instant::now(),
-            script: std::env::var("MTPX_SCRIPT").map(|s| s.split(';').map(|p| p.trim().to_string()).collect()).unwrap_or_default(),
+            script: std::env::var("DROIDCOPY_SCRIPT").map(|s| s.split(';').map(|p| p.trim().to_string()).collect()).unwrap_or_default(),
             script_wait: None,
             inject: VecDeque::new(),
+            updater: update::Updater::default(),
             settings,
         };
+        if app.settings.check_updates {
+            app.updater.spawn_check(cc.egui_ctx.clone());
+        }
         app.local.show_hidden = app.settings.show_hidden;
         app.device.show_hidden = app.settings.show_hidden;
         let start = app.settings.local_dir.clone().filter(|p| p.is_dir());
@@ -239,7 +251,7 @@ impl App {
         self.next_session += 1;
         let session = worker::connect(id, target.clone(), self.tx.clone(), ctx.clone());
         let root_id = match target.kind() {
-            Kind::Mtp => mtpx::mtp::ROOT_ID.to_string(),
+            Kind::Mtp => droidcopy::mtp::ROOT_ID.to_string(),
             Kind::Adb => String::new(),
         };
         // Keep the place when switching modes: folder names are the same either way.
@@ -384,7 +396,7 @@ impl App {
             Action::Rename(row) => self.dialog = Some(Dialog::Rename { side, name: row.name.clone(), row }),
             Action::NewFolder => {
                 let taken: Vec<String> = pane.rows().iter().map(|r| r.name.to_lowercase()).collect();
-                let name = mtpx::transfer::unique_name("New folder", |n| taken.contains(&n.to_lowercase()));
+                let name = droidcopy::transfer::unique_name("New folder", |n| taken.contains(&n.to_lowercase()));
                 self.dialog = Some(Dialog::NewFolder { side, name });
             }
             Action::Reveal(row) => {
@@ -442,8 +454,8 @@ impl App {
             Side::Device => {
                 // Copy it to a temporary folder, then open it from there.
                 let Some(item) = self.remote_item(&row) else { return };
-                let dir = std::env::temp_dir().join("mtpx-open").join(format!("{}", self.next_job));
-                let file = dir.join(mtpx::transfer::local_name(&row.name));
+                let dir = std::env::temp_dir().join("droidcopy-open").join(format!("{}", self.next_job));
+                let file = dir.join(droidcopy::transfer::local_name(&row.name));
                 let opts = Options { conflict: Conflict::Replace, ..self.options() };
                 self.next_urgent = true;
                 self.start_job(Spec::Download { sources: vec![item], dest: dir }, opts, Some(file), None);
@@ -617,7 +629,7 @@ impl App {
                     if let Some(c) = &mut self.conn {
                         c.kind = Kind::Mtp;
                         c.state = ConnState::Ready;
-                        c.root_id = mtpx::mtp::ROOT_ID.to_string();
+                        c.root_id = droidcopy::mtp::ROOT_ID.to_string();
                         // MTP allows one operation at a time: browse through the job thread.
                         c.session.browse = c.session.jobs.clone();
                     }
@@ -643,7 +655,7 @@ impl App {
                     }
                     if let Some((total, free)) = value {
                         for r in self.device.rows_mut().iter_mut().filter(|r| r.key == storage_id) {
-                            r.note = format!("{} free of {}", mtpx::human_size(free), mtpx::human_size(total));
+                            r.note = format!("{} free of {}", droidcopy::human_size(free), droidcopy::human_size(total));
                         }
                     }
                 }
@@ -664,13 +676,13 @@ impl App {
         }
     }
 
-    fn on_device_listing(&mut self, result: Result<Vec<mtpx::backend::Entry>, String>) {
+    fn on_device_listing(&mut self, result: Result<Vec<droidcopy::backend::Entry>, String>) {
         let at_root = self.device.crumbs.is_empty();
         match result {
             Ok(entries) => {
                 let mut rows: Vec<Row> = entries
                     .into_iter()
-                    .filter(|e| !e.name.ends_with(mtpx::transfer::PART_SUFFIX))
+                    .filter(|e| !e.name.ends_with(droidcopy::transfer::PART_SUFFIX))
                     .map(Row::from_entry)
                     .collect();
                 if at_root {
@@ -743,7 +755,7 @@ impl App {
     }
 
     // -----------------------------------------------------------------------
-    // Scripted runs for testing: MTPX_SCRIPT="local=C:\x;device=Internal shared storage/Download;
+    // Scripted runs for testing: DROIDCOPY_SCRIPT="local=C:\x;device=Internal shared storage/Download;
     // select=all@local;copy=local;wait=jobs;shot=out.png;exit"
 
     fn run_script(&mut self, ctx: &egui::Context) {
@@ -1007,6 +1019,7 @@ impl eframe::App for App {
     fn on_exit(&mut self) {
         self.settings.show_hidden = self.local.show_hidden;
         self.settings.save();
+        self.updater.apply_on_exit();
     }
 }
 
@@ -1093,11 +1106,26 @@ impl App {
                 egui::Popup::from_toggle_button_response(&gear)
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .show(|ui| self.settings_ui(ui));
+                if let Some(version) = self.updater.ready_version() {
+                    ui.add_space(4.0);
+                    let label = format!("{}  Update to {version}", icon::ARROW_UP);
+                    let resp = theme::chip(ui, &label, pal.accent_bg, pal.accent_text)
+                        .on_hover_text("Restart DroidCopy to install the new version. It also installs by itself when you close DroidCopy.");
+                    if resp.clicked() {
+                        if self.active_jobs() > 0 {
+                            self.toast("Wait for the transfers to finish before restarting", true);
+                        } else {
+                            self.settings.show_hidden = self.local.show_hidden;
+                            self.settings.save();
+                            self.updater.restart_now();
+                        }
+                    }
+                }
                 if let Some((total, free)) = self.space {
                     ui.add_space(8.0);
                     let used = 1.0 - free as f32 / total.max(1) as f32;
                     theme::progress_bar(ui, 80.0, used, if used > 0.9 { pal.danger } else { pal.accent });
-                    ui.label(egui::RichText::new(format!("{} free of {}", mtpx::human_size(free), mtpx::human_size(total))).size(SMALL).color(pal.text2));
+                    ui.label(egui::RichText::new(format!("{} free of {}", droidcopy::human_size(free), droidcopy::human_size(total))).size(SMALL).color(pal.text2));
                 }
             });
         });
@@ -1133,6 +1161,9 @@ impl App {
             self.chosen_mode = None;
             self.settings.save();
         }
+        if ui.checkbox(&mut self.settings.check_updates, "Check for updates at startup").changed() {
+            self.settings.save();
+        }
         ui.add_space(8.0);
         ui.separator();
         ui.label(egui::RichText::new("Shortcuts").font(semibold(SMALL)).color(pal.text2));
@@ -1148,6 +1179,8 @@ impl App {
                 ui.label(egui::RichText::new(what).size(SMALL).color(pal.muted));
             });
         }
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new(format!("DroidCopy {}", env!("CARGO_PKG_VERSION"))).size(SMALL).color(pal.muted));
     }
 
     fn panes(&mut self, ui: &mut Ui) {
@@ -1368,7 +1401,7 @@ impl App {
                     let done = s.copied_files + s.skipped_files + s.failed_files;
                     let mut t = format!("{done}/{} · {:.1} MB/s", s.total_files, s.rate / 1e6);
                     if let Some(eta) = s.eta() {
-                        t += &format!(" · {} left", mtpx::human_duration(eta));
+                        t += &format!(" · {} left", droidcopy::human_duration(eta));
                     }
                     t
                 }
@@ -1705,14 +1738,14 @@ impl App {
         if sources.is_empty() {
             return None;
         }
-        let temp = std::env::temp_dir().join("mtpx-drag").join(format!("{}-{}", std::process::id(), self.next_job));
+        let temp = std::env::temp_dir().join("droidcopy-drag").join(format!("{}-{}", std::process::id(), self.next_job));
         if std::fs::create_dir_all(&temp).is_err() {
             return None;
         }
         // Placeholders so drop targets that look before the drop see real paths.
         let mut files = Vec::new();
         for s in &sources {
-            let p = temp.join(mtpx::transfer::local_name(&s.entry.name));
+            let p = temp.join(droidcopy::transfer::local_name(&s.entry.name));
             let _ = if s.entry.is_dir { std::fs::create_dir_all(&p) } else { std::fs::File::create(&p).map(|_| ()) };
             files.push(p);
         }

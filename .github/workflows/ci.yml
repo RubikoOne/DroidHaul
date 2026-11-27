@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Pinned: eframe 0.32 / rfd 0.15 are the newest that build on this version.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.91.0
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Test
+        run: cargo test --release --locked
+
+      - name: Clippy
+        run: cargo clippy --release --locked
+
+      # Every build also makes an installer, so packaging problems show up before a release.
+      - name: Package
+        shell: pwsh
+        run: ./scripts/package.ps1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DroidCopy-windows-x64
+          path: |
+            dist/releases/DroidCopy-win-Setup.exe
+            dist/releases/DroidCopy-win-Portable.zip
+
+  # Pushing a tag such as v0.2.0 builds the installer and update packages and uploads them
+  # to a DRAFT GitHub release. Installed copies only see a release once it is published,
+  # so check the draft, then press Publish.
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+      REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.91.0
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check the tag matches Cargo.toml
+        shell: pwsh
+        run: |
+          $cargo = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if ("v$cargo" -ne "${{ github.ref_name }}") { throw "Tag ${{ github.ref_name }} does not match Cargo.toml version $cargo" }
+
+      - name: Package
+        shell: pwsh
+        run: ./scripts/package.ps1
+
+      - name: Upload draft release
+        shell: pwsh
+        run: >
+          dotnet vpk upload github
+          --outputDir dist/releases
+          --repoUrl $env:REPO_URL
+          --token $env:GITHUB_TOKEN
+          --tag ${{ github.ref_name }}
+          --releaseName "DroidCopy ${{ github.ref_name }}"

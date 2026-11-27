@@ -8,16 +8,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use mtpx::adb::{self, AdbDevice};
-use mtpx::backend::Backend;
-use mtpx::human_size as human;
-use mtpx::mtp::{self, MtpDevice};
-use mtpx::transfer::{self, Conflict, Job, Options, Phase, RemoteDir, Spec, Step};
+use droidcopy::adb::{self, AdbDevice};
+use droidcopy::backend::Backend;
+use droidcopy::human_size as human;
+use droidcopy::mtp::{self, MtpDevice};
+use droidcopy::transfer::{self, Conflict, Job, Options, Phase, RemoteDir, Spec, Step};
 
 const USAGE: &str = "\
-mtpx - Android file transfer over MTP or ADB
+droidcopy-cli - Android file transfer over MTP or ADB
 
-Usage: mtpx [options] <command>
+Usage: droidcopy-cli [options] <command>
 
 Commands:
   devices                         List connected devices (MTP and ADB)
@@ -291,7 +291,7 @@ fn run_job(target: &mut Target, dev: &mut Box<dyn Backend>, spec: Spec, opts: Op
 const SMALL_SIZE: usize = 32 * 1024;
 
 fn bench(target: &mut Target, dev: &mut Box<dyn Backend>, device_dir: &str, big_mb: u64, small_count: u32) -> Result<()> {
-    let tag = format!("mtpx-bench-{}", std::process::id());
+    let tag = format!("droidcopy-bench-{}", std::process::id());
     let tmp = std::env::temp_dir().join(&tag);
     let src = tmp.join("up");
     let down = tmp.join("down");
@@ -355,7 +355,7 @@ fn bench(target: &mut Target, dev: &mut Box<dyn Backend>, device_dir: &str, big_
 /// Push a tree of awkward files, pull it back, compare. Then run the same push again to
 /// check that nothing is copied twice.
 fn torture(target: &mut Target, dev: &mut Box<dyn Backend>, device_dir: &str, opts: Options) -> Result<()> {
-    let tag = format!("mtpx-torture-{}", std::process::id());
+    let tag = format!("droidcopy-torture-{}", std::process::id());
     let tmp = std::env::temp_dir().join(&tag);
     let root = tmp.join("up").join(&tag);
     let down = tmp.join("down");

@@ -11,10 +11,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use eframe::egui;
-use mtpx::adb::{self, AdbDevice, AdbInfo};
-use mtpx::backend::{Backend, Entry, Kind};
-use mtpx::mtp::{self, MtpDevice};
-use mtpx::transfer::{Job, Step};
+use droidcopy::adb::{self, AdbDevice, AdbInfo};
+use droidcopy::backend::{Backend, Entry, Kind};
+use droidcopy::mtp::{self, MtpDevice};
+use droidcopy::transfer::{Job, Step};
 
 use crate::pane::Row;
 
@@ -154,9 +154,9 @@ fn run(session: u64, target: Target, main: bool, rx: Receiver<Cmd>, tx: Sender<M
     let mut last_try = Instant::now();
     let mut lost_since: Option<Instant> = None;
     let mut nudged: Option<Instant> = None;
-    // Testing aid: MTPX_TEST_ADB_DIE=<seconds> makes ADB "stop responding" after that long.
+    // Testing aid: DROIDCOPY_TEST_ADB_DIE=<seconds> makes ADB "stop responding" after that long.
     let started = Instant::now();
-    let die_after = std::env::var("MTPX_TEST_ADB_DIE").ok().and_then(|v| v.parse::<f32>().ok()).map(Duration::from_secs_f32);
+    let die_after = std::env::var("DROIDCOPY_TEST_ADB_DIE").ok().and_then(|v| v.parse::<f32>().ok()).map(Duration::from_secs_f32);
     let adb_dead = |t: &Target| matches!(t, Target::Adb { .. }) && die_after.is_some_and(|d| started.elapsed() > d);
 
     loop {

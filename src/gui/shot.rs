@@ -1,4 +1,4 @@
-//! Self-screenshots for testing (see `MTPX_SCRIPT` in main.rs): a minimal PNG encoder.
+//! Self-screenshots for testing (see `DROIDCOPY_SCRIPT` in main.rs): a minimal PNG encoder.
 
 use std::io::Write;
 use std::path::Path;

@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use mtpx::transfer::{Phase, Snapshot};
+use droidcopy::transfer::{Phase, Snapshot};
 use windows::Win32::Foundation::{
     DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC, E_FAIL, E_NOTIMPL,
     OLE_E_ADVISENOTSUPPORTED, S_OK,
@@ -46,7 +46,7 @@ pub struct OutState {
 
 /// Private format marking our own drags, so our window doesn't accept them back.
 pub fn self_format() -> u16 {
-    unsafe { RegisterClipboardFormatW(w!("MtpxDragOut")) as u16 }
+    unsafe { RegisterClipboardFormatW(w!("DroidCopyDragOut")) as u16 }
 }
 
 fn preferred_effect_format() -> u16 {

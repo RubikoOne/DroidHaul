@@ -1,8 +1,8 @@
-//! Preferences kept between runs in `%APPDATA%\mtpx\settings.txt` (one `key=value` per line).
+//! Preferences kept between runs in `%APPDATA%\DroidCopy\settings.txt` (one `key=value` per line).
 
 use std::path::PathBuf;
 
-use mtpx::transfer::Conflict;
+use droidcopy::transfer::Conflict;
 
 #[derive(Clone)]
 pub struct Settings {
@@ -15,6 +15,8 @@ pub struct Settings {
     /// Names from the device root to the last folder shown.
     pub device_path: Vec<String>,
     pub split: f32,
+    /// Look for a new version on GitHub when the app starts.
+    pub check_updates: bool,
 }
 
 impl Default for Settings {
@@ -27,12 +29,13 @@ impl Default for Settings {
             prefer_adb: true,
             device_path: Vec::new(),
             split: 0.5,
+            check_updates: true,
         }
     }
 }
 
 fn file() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("mtpx").join("settings.txt"))
+    std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("DroidCopy").join("settings.txt"))
 }
 
 impl Settings {
@@ -48,6 +51,7 @@ impl Settings {
                 "show_hidden" => s.show_hidden = value == "1",
                 "prefer_adb" => s.prefer_adb = value != "0",
                 "device_path" => s.device_path = value.split('/').filter(|p| !p.is_empty()).map(String::from).collect(),
+                "check_updates" => s.check_updates = value != "0",
                 "split" => s.split = value.parse().unwrap_or(0.5f32).clamp(0.2, 0.8),
                 _ => {}
             }
@@ -60,7 +64,7 @@ impl Settings {
         let _ = std::fs::create_dir_all(path.parent().unwrap());
         let flag = |b: bool| if b { "1" } else { "0" };
         let text = format!(
-            "local_dir={}\nconflict={}\nverify={}\nshow_hidden={}\nprefer_adb={}\ndevice_path={}\nsplit={:.3}\n",
+            "local_dir={}\nconflict={}\nverify={}\nshow_hidden={}\nprefer_adb={}\ndevice_path={}\nsplit={:.3}\ncheck_updates={}\n",
             self.local_dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
             self.conflict.key(),
             flag(self.verify),
@@ -68,6 +72,7 @@ impl Settings {
             flag(self.prefer_adb),
             self.device_path.join("/"),
             self.split,
+            flag(self.check_updates),
         );
         let _ = std::fs::write(path, text);
     }

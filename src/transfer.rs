@@ -22,7 +22,7 @@ use crate::backend::{Backend, Entry};
 use crate::mtp::Cancelled;
 
 /// Suffix for files being downloaded; renamed to the real name only once complete.
-pub const PART_SUFFIX: &str = ".mtpx-part";
+pub const PART_SUFFIX: &str = ".droidcopy-part";
 
 /// What to do when the destination already has an item with the same name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

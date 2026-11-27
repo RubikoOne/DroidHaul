@@ -508,7 +508,7 @@ impl AdbDevice {
                 }
             }
         } else {
-            const MARK: &str = "__MTPX_EXIT_";
+            const MARK: &str = "__DROIDCOPY_EXIT_";
             let s = open_service(&self.serial, &format!("shell:{cmd} 2>&1; echo {MARK}$?"))?;
             s.set_read_timeout(Some(Duration::from_secs(600)))?;
             let mut text = String::new();

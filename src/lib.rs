@@ -1,4 +1,4 @@
-//! mtpx: a reliable file transfer client for Android devices on Windows.
+//! DroidCopy: a reliable file transfer client for Android devices on Windows.
 //!
 //! `backend` is the common device interface, implemented by `mtp` (Windows Portable
 //! Devices; any phone in "File transfer" mode) and `adb` (Android Debug Bridge; needs USB

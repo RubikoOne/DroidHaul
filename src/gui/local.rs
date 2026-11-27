@@ -47,7 +47,7 @@ pub fn list(path: &Path) -> Result<Vec<Row>, String> {
     let mut rows = Vec::new();
     for item in rd.flatten() {
         // Files still being written by a transfer are not shown.
-        if item.file_name().to_string_lossy().ends_with(mtpx::transfer::PART_SUFFIX) {
+        if item.file_name().to_string_lossy().ends_with(droidcopy::transfer::PART_SUFFIX) {
             continue;
         }
         let p = item.path();
@@ -101,7 +101,7 @@ pub fn roots() -> Vec<Row> {
         let letter = drive.trim_end_matches('\\').to_string();
         let name = if label.is_empty() { format!("Local disk ({letter})") } else { format!("{label} ({letter})") };
         let note = disk_space(Path::new(&drive))
-            .map(|(total, free)| format!("{} free of {}", mtpx::human_size(free), mtpx::human_size(total)))
+            .map(|(total, free)| format!("{} free of {}", droidcopy::human_size(free), droidcopy::human_size(total)))
             .unwrap_or_default();
         rows.push(Row {
             key: drive.clone(),

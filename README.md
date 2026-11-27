@@ -1,0 +1,128 @@
+<p align="center"><img src="assets/icon.png" width="96" alt=""></p>
+
+# DroidCopy
+
+Fast, reliable file transfer between Windows and Android devices, over MTP or ADB.
+
+Copying to and from a phone in Windows Explorer is slow, stalls on big folders, and
+gives up without telling you what was left behind. DroidCopy is a dual-pane file
+manager that plans each copy before it starts, retries what fails, checks at the end
+that every file arrived at full size, and picks up where it left off if the cable
+comes loose.
+
+## Features
+
+- **Two ways to connect.** Plain MTP (works with any Android phone, nothing to set
+  up) or ADB (much faster for many small files; needs USB debugging). If ADB stops
+  responding in the middle of a job, the job continues over MTP.
+- **Copies you can trust.** Exact totals before starting, retries per file, and a
+  final re-listing of every destination folder that re-copies anything missing or
+  short. You can also have every copied file read back and compared byte for byte.
+- **Nothing half-written.** Files are written under a temporary name and renamed
+  only once complete. Replacing a file never deletes the old one first.
+- **Survives disconnects.** Unplugging pauses the job; plug back in and it resumes.
+- **Name conflicts:** skip files of the same size (the default), skip, replace or
+  keep both.
+- **Dual-pane window.** PC on the left, device on the right, with multi-select,
+  sorting, filtering, breadcrumbs and typed paths. Copy with the arrow buttons,
+  Ctrl+Enter or by dragging between the panes.
+- **Drag and drop with Explorer** in both directions, including files from inside
+  zip archives.
+- **Transfer strip** with progress, speed, ETA, pause, cancel and retry.
+- **Keeps itself up to date.** New versions download in the background and install
+  when you restart or close the app.
+- **Command-line tool** for scripting, benchmarking and stress-testing a device.
+
+## Requirements
+
+- Windows 10 or 11 (64-bit).
+- An Android device connected over USB and set to **File transfer** mode.
+- For ADB (optional): USB debugging enabled on the device, and
+  [Android platform-tools](https://developer.android.com/tools/releases/platform-tools)
+  installed. `adb.exe` is found on `PATH`, in the Android SDK folder, or in
+  `C:\platform-tools`. Without it, DroidCopy uses MTP.
+
+## Install
+
+Download **DroidCopy-win-Setup.exe** from the
+[Releases page](https://github.com/RubikoOne/DroidCopy/releases/latest) and run
+it. It installs for your user only (no administrator rights needed), adds DroidCopy
+to the Start menu and the desktop, and can be removed from **Settings → Apps**.
+
+Prefer not to install? **DroidCopy-win-Portable.zip** runs from any folder.
+
+DroidCopy isn't code-signed, so Windows SmartScreen warns about it the first time.
+Choose **More info → Run anyway**.
+
+### Updates
+
+When DroidCopy starts, it checks the Releases page for a newer version and downloads
+it in the background. An **Update to x.y.z** button then appears at the top right:
+click it to restart into the new version, or just keep working and the update
+installs when you close DroidCopy. You can turn the check off in Settings (the gear
+icon).
+
+## Using the window
+
+| Keys | Action |
+| --- | --- |
+| Ctrl+Enter | Copy the selection to the other pane |
+| Space / Ctrl+A | Check one / all |
+| Ctrl+F / Ctrl+L | Filter / type a path |
+| Del | Delete (to the Recycle Bin on the PC side) |
+| F2 | Rename |
+| F5 | Refresh |
+| Tab | Switch panes |
+
+Settings are saved in `%APPDATA%\DroidCopy\settings.txt`.
+
+## Command line
+
+`droidcopy-cli.exe` sits next to `DroidCopy.exe` (for an installed copy, in
+`%LOCALAPPDATA%\DroidCopy\current`).
+
+```
+droidcopy-cli devices
+droidcopy-cli ls "Internal shared storage/DCIM"
+droidcopy-cli pull "Internal shared storage/DCIM/Camera" D:\Photos
+droidcopy-cli push D:\Music "Internal shared storage/Music"
+droidcopy-cli --adb --verify pull "Internal shared storage/Download" .
+```
+
+Run it with no arguments for every command and option. Set `DROIDCOPY_DEBUG=1` to
+print a debug log.
+
+## Building from source
+
+Needs Rust 1.91 or newer with the MSVC toolchain.
+
+```
+cargo build --release
+cargo test --release
+```
+
+The binaries end up in `target\release\`. The tests run the transfer engine against
+an in-memory device that can simulate disconnects, short writes and corrupted copies,
+so they don't need a phone.
+
+To build the installer as well (needs the .NET SDK for Velopack's `vpk` tool):
+
+```
+pwsh scripts/package.ps1
+```
+
+This writes the installer, the portable zip and the update packages to
+`dist\releases\`. The app icon is drawn by `tools/make_icon.py` (needs Pillow).
+
+## Releasing
+
+1. Bump `version` in `Cargo.toml` and commit.
+2. Tag and push: `git tag v0.2.0 && git push origin v0.2.0`.
+3. GitHub Actions builds the installer and update packages and uploads them to a
+   **draft** release. Check it, add notes, and press **Publish**. Installed copies
+   only see published releases.
+
+## License
+
+[MIT](LICENSE). Icons come from [Phosphor](https://phosphoricons.com/) (MIT,
+see `assets/Phosphor-LICENSE-MIT.txt`).

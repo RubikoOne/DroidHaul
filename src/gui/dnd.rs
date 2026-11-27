@@ -243,7 +243,7 @@ fn read_drop(data: &IDataObject) -> anyhow::Result<(Vec<PathBuf>, Option<PathBuf
     if offers(data, CF_HDROP.0) {
         return Ok((hdrop_paths(data)?, None));
     }
-    let dir = std::env::temp_dir().join(format!("mtpx-drop-{}-{}", std::process::id(), unique()));
+    let dir = std::env::temp_dir().join(format!("droidcopy-drop-{}-{}", std::process::id(), unique()));
     fs::create_dir_all(&dir)?;
     match extract_virtual(data, &dir) {
         Ok(paths) => Ok((paths, Some(dir))),
@@ -303,7 +303,7 @@ fn extract_virtual(data: &IDataObject, dir: &Path) -> anyhow::Result<Vec<PathBuf
         let parts: Vec<String> = rel
             .split(['\\', '/'])
             .filter(|p| !p.is_empty() && *p != "." && *p != "..")
-            .map(mtpx::transfer::local_name)
+            .map(droidcopy::transfer::local_name)
             .collect();
         if parts.is_empty() {
             continue;
