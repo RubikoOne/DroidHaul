@@ -29,6 +29,9 @@ comes loose.
 - **Drag and drop with Explorer** in both directions, including files from inside
   zip archives.
 - **Transfer strip** with progress, speed, ETA, pause, cancel and retry.
+- **Shows the USB link** (USB 2.0, USB 3 at 5 Gb/s...) next to the device, and
+  explains what limits the speed, such as a USB 2.0 cable on a phone and PC that
+  both support USB 3.
 - **Keeps itself up to date.** New versions download in the background and install
   when you restart or close the app.
 - **Command-line tool** for scripting, benchmarking and stress-testing a device.
@@ -83,6 +86,7 @@ Settings are saved in `%APPDATA%\DroidCopy\settings.txt`.
 
 ```
 droidcopy-cli devices
+droidcopy-cli usb
 droidcopy-cli ls "Internal shared storage/DCIM"
 droidcopy-cli pull "Internal shared storage/DCIM/Camera" D:\Photos
 droidcopy-cli push D:\Music "Internal shared storage/Music"

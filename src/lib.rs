@@ -8,6 +8,7 @@ pub mod adb;
 pub mod backend;
 pub mod mtp;
 pub mod transfer;
+pub mod usb;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

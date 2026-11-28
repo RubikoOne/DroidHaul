@@ -209,6 +209,12 @@ impl App {
         self.conn.as_ref().is_some_and(|c| c.state == ConnState::Ready)
     }
 
+    /// The USB link of the device that is open.
+    fn current_link(&self) -> Option<droidcopy::usb::Link> {
+        let key = &self.conn.as_ref()?.slot;
+        self.devices.iter().find(|d| &d.key == key)?.link
+    }
+
     fn active_jobs(&self) -> usize {
         self.jobs.iter().filter(|j| !j.done).count()
     }
@@ -1089,6 +1095,17 @@ impl App {
                 }
             }
 
+            // USB link speed, so slow copies have an explanation.
+            if let Some(link) = self.current_link() {
+                let slower = link.held_back() || (link.speed < droidcopy::usb::Speed::Super && link.device_usb3);
+                let (fill, color, text) = if slower {
+                    (pal.chip, pal.warning, format!("{}  {}", icon::WARNING, link.summary()))
+                } else {
+                    (pal.chip, pal.text2, format!("{}  {}", icon::USB, link.summary()))
+                };
+                theme::chip(ui, &text, fill, color).on_hover_text(link.explanation());
+            }
+
             let status = match self.conn.as_ref().map(|c| &c.state) {
                 None if self.devices.is_empty() => (String::new(), pal.muted),
                 None => ("Not connected".into(), pal.muted),
@@ -1400,6 +1417,9 @@ impl App {
                 _ => {
                     let done = s.copied_files + s.skipped_files + s.failed_files;
                     let mut t = format!("{done}/{} · {:.1} MB/s", s.total_files, s.rate / 1e6);
+                    if let Some(link) = self.current_link() {
+                        t += &format!(" over {}", link.speed.label());
+                    }
                     if let Some(eta) = s.eta() {
                         t += &format!(" · {} left", droidcopy::human_duration(eta));
                     }

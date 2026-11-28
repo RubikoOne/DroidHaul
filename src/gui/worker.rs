@@ -32,6 +32,8 @@ pub struct DeviceSlot {
     pub name: String,
     pub mtp: Option<MtpInfo>,
     pub adb: Option<AdbInfo>,
+    /// How it is attached over USB, when Windows can tell.
+    pub link: Option<droidcopy::usb::Link>,
 }
 
 impl DeviceSlot {
@@ -380,7 +382,7 @@ fn scan(adb_available: bool) -> Vec<DeviceSlot> {
             .iter()
             .position(|a| m.serial.as_ref().is_some_and(|s| s.eq_ignore_ascii_case(&a.serial)))
             .map(|i| adbs.remove(i));
-        slots.push(DeviceSlot { key: m.serial.clone().unwrap_or_else(|| m.id.clone()), name: m.name.clone(), mtp: Some(m), adb: paired });
+        slots.push(DeviceSlot { key: m.serial.clone().unwrap_or_else(|| m.id.clone()), name: m.name.clone(), mtp: Some(m), adb: paired, link: None });
     }
     // Pair by name when Windows did not tell us the serial.
     for a in std::mem::take(&mut adbs) {
@@ -388,8 +390,15 @@ fn scan(adb_available: bool) -> Vec<DeviceSlot> {
         if let Some(slot) = slots.iter_mut().find(|s| s.adb.is_none() && norm(&s.name) == norm(&a.model)) {
             slot.adb = Some(a);
         } else {
-            slots.push(DeviceSlot { key: a.serial.clone(), name: a.model.clone(), mtp: None, adb: Some(a) });
+            slots.push(DeviceSlot { key: a.serial.clone(), name: a.model.clone(), mtp: None, adb: Some(a), link: None });
         }
+    }
+    for slot in &mut slots {
+        slot.link = slot
+            .mtp
+            .as_ref()
+            .and_then(|m| droidcopy::usb::for_interface(&m.id))
+            .or_else(|| slot.adb.as_ref().and_then(|a| droidcopy::usb::for_serial(&a.serial)));
     }
     slots.sort_by(|a, b| a.name.cmp(&b.name).then(a.key.cmp(&b.key)));
     slots

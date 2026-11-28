@@ -21,6 +21,7 @@ Usage: droidcopy-cli [options] <command>
 
 Commands:
   devices                         List connected devices (MTP and ADB)
+  usb                             Show the USB link speed of everything plugged in
   ls [device-path]                List a folder (default: the storages)
   pull <device-path>... <local-dir>  Copy files or folders from the device
   push <local-path>... <device-dir>  Copy files or folders to the device
@@ -89,14 +90,30 @@ fn run() -> Result<()> {
     }
     mtp::init_com()?;
 
+    if cmd == "usb" {
+        for (name, link) in droidcopy::usb::list_all() {
+            let can = match (link.device_usb3, link.port_usb3) {
+                (true, true) => "device and port support USB 3",
+                (true, false) => "device supports USB 3, port does not",
+                (false, true) => "port supports USB 3, device does not",
+                (false, false) => "USB 2.0 device and port",
+            };
+            let warn = if link.held_back() { "  <- running slower than it could" } else { "" };
+            println!("{:<16} {name}  ({can}){warn}", link.speed.label());
+        }
+        return Ok(());
+    }
+
     if cmd == "devices" {
         for d in mtp::list_devices()? {
             let kind = if d.is_mtp { "MTP  " } else { "drive" };
-            println!("{kind}  {}  ({})  serial={}", d.name, d.manufacturer, d.serial.as_deref().unwrap_or("?"));
+            let link = droidcopy::usb::for_interface(&d.id).map(|l| format!("  {}", l.summary())).unwrap_or_default();
+            println!("{kind}  {}  ({})  serial={}{link}", d.name, d.manufacturer, d.serial.as_deref().unwrap_or("?"));
         }
         if adb::ensure_server() {
             for d in adb::list_devices()? {
-                println!("ADB    {}  serial={}  [{}]", d.model, d.serial, d.state);
+                let link = droidcopy::usb::for_serial(&d.serial).map(|l| format!("  {}", l.summary())).unwrap_or_default();
+                println!("ADB    {}  serial={}  [{}]{link}", d.model, d.serial, d.state);
             }
         } else {
             println!("(ADB not available: adb.exe not found)");
