@@ -44,9 +44,9 @@ jobs:
             dist/releases/DroidCopy-win-Setup.exe
             dist/releases/DroidCopy-win-Portable.zip
 
-  # Pushing a tag such as v0.2.0 builds the installer and update packages and uploads them
-  # to a DRAFT GitHub release. Installed copies only see a release once it is published,
-  # so check the draft, then press Publish.
+  # Pushing a tag such as v0.2.0 builds the installer and update packages and publishes
+  # them as a GitHub release straight away. Installed copies pick it up the next time they
+  # start.
   release:
     if: github.ref_type == 'tag'
     needs: build
@@ -75,7 +75,7 @@ jobs:
         shell: pwsh
         run: ./scripts/package.ps1
 
-      - name: Upload draft release
+      - name: Publish release
         shell: pwsh
         run: >
           dotnet vpk upload github
@@ -84,3 +84,4 @@ jobs:
           --token $env:GITHUB_TOKEN
           --tag ${{ github.ref_name }}
           --releaseName "DroidCopy ${{ github.ref_name }}"
+          --publish

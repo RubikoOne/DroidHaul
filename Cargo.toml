@@ -1,6 +1,6 @@
 [package]
 name = "droidcopy"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "Fast, reliable file transfer between Windows and Android devices, over MTP or ADB"
 license = "MIT"

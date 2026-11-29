@@ -122,9 +122,10 @@ This writes the installer, the portable zip and the update packages to
 
 1. Bump `version` in `Cargo.toml` and commit.
 2. Tag and push: `git tag v0.2.0 && git push origin v0.2.0`.
-3. GitHub Actions builds the installer and update packages and uploads them to a
-   **draft** release. Check it, add notes, and press **Publish**. Installed copies
-   only see published releases.
+3. GitHub Actions builds the installer and update packages and publishes them as a
+   release. Installed copies offer the update the next time they start.
+
+Tags must match the version in `Cargo.toml`, or the release step stops.
 
 ## License
 
