@@ -138,11 +138,16 @@ pub fn for_serial(serial: &str) -> Option<Link> {
 /// The link of a device node, or of the USB device above it (for a composite device's
 /// interface, a storage volume and the like).
 pub fn for_instance_id(instance_id: &str) -> Option<Link> {
+    // Walk up until a node sits directly on a hub port. Interface IDs vary too much to tell
+    // from the name alone: `...&MI_00\...` on most phones, but Samsung's MTP interface is
+    // `USB\VID_04E8&PID_6860&MS_COMP_MTP&SAMSUNG_ANDROID\...`, which looks like a device.
     let mut node = locate(instance_id)?;
     let mut id = instance_id.to_string();
     for _ in 0..8 {
-        if is_usb_device(&id) {
-            return query_port(node);
+        if is_usb_device(&id)
+            && let Some(link) = query_port(node)
+        {
+            return Some(link);
         }
         node = parent(node)?;
         id = device_id(node)?;

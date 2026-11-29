@@ -141,6 +141,8 @@ struct App {
     /// Synthetic input for scripted tests, one batch per frame.
     inject: VecDeque<(Vec<egui::Event>, egui::Modifiers)>,
     updater: update::Updater,
+    /// When the device root was last listed again while it showed no storages.
+    empty_recheck: Instant,
 }
 
 impl App {
@@ -186,6 +188,7 @@ impl App {
             script_wait: None,
             inject: VecDeque::new(),
             updater: update::Updater::default(),
+            empty_recheck: Instant::now(),
             settings,
         };
         if app.settings.check_updates {
@@ -207,6 +210,16 @@ impl App {
 
     fn ready(&self) -> bool {
         self.conn.as_ref().is_some_and(|c| c.state == ConnState::Ready)
+    }
+
+    /// Connected over MTP, but the device offers no storages: a phone set to "Charging only"
+    /// (or locked) still answers over MTP, just with nothing in it.
+    fn no_storages(&self) -> bool {
+        self.conn.as_ref().is_some_and(|c| c.state == ConnState::Ready && c.kind == Kind::Mtp)
+            && self.device.crumbs.is_empty()
+            && !self.device.loading
+            && self.device.error.is_none()
+            && self.device.rows().is_empty()
     }
 
     /// The USB link of the device that is open.
@@ -650,7 +663,9 @@ impl App {
                         c.state = ConnState::Ready;
                     }
                     self.reload(Side::Device);
-                    self.toast("The device is back. Transfers continue.", false);
+                    if self.active_jobs() > 0 {
+                        self.toast("The device is back. Transfers continue.", false);
+                    }
                 }
                 Msg::Listing { session, req, result } if session == current && req == self.device.req => {
                     self.on_device_listing(result);
@@ -1017,6 +1032,15 @@ impl eframe::App for App {
         self.global_keys(ctx);
 
         self.refresh_destinations();
+        // Switching to "File transfer" resets the device's MTP session; asking again notices
+        // that and reconnects.
+        if self.no_storages() {
+            if self.empty_recheck.elapsed() >= Duration::from_secs(2) {
+                self.empty_recheck = Instant::now();
+                self.reload(Side::Device);
+            }
+            ctx.request_repaint_after(Duration::from_secs(2));
+        }
         if self.active_jobs() > 0 || !self.toasts.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(150));
         }
@@ -1306,6 +1330,16 @@ impl App {
                 title: "Couldn't connect to the device".into(),
                 lines: vec![e.clone(), "Unlock the device and check that File transfer is selected. It retries on its own.".into()],
                 busy: false,
+            }),
+            Some(ConnState::Ready) if self.no_storages() => Some(Placeholder {
+                icon: icon::USB,
+                title: "Choose File transfer on the device".into(),
+                lines: vec![
+                    "It's connected, but only for charging, so its files aren't available yet.".into(),
+                    "Unlock it, then tap the USB notification (or Settings → Connected devices → USB) and choose File transfer.".into(),
+                    "DroidCopy notices the change by itself.".into(),
+                ],
+                busy: true,
             }),
             Some(ConnState::Lost) if self.device.rows().is_empty() => Some(Placeholder {
                 icon: icon::PLUGS,

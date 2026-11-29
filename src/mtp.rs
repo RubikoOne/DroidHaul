@@ -619,7 +619,7 @@ impl Backend for MtpDevice {
 /// HRESULTs that mean the device went away or the session broke, as opposed to a
 /// problem with one object.
 pub fn is_disconnect_error(err: &anyhow::Error) -> bool {
-    const CODES: [u32; 10] = [
+    const CODES: [u32; 11] = [
         0x8007048F, // ERROR_DEVICE_NOT_CONNECTED
         0x8007001F, // ERROR_GEN_FAILURE
         0x80070079, // ERROR_SEM_TIMEOUT
@@ -630,6 +630,9 @@ pub fn is_disconnect_error(err: &anyhow::Error) -> bool {
         0x80042002, // E_WPD_DEVICE_NOT_OPEN
         0x80042006, // E_WPD_DEVICE_IS_HUNG
         0x80070006, // E_HANDLE
+        // RO_E_CLOSED: the session was shut down under us, e.g. a phone switching from
+        // "Charging only" to "File transfer" resets MTP without leaving the device list.
+        0x802A0002,
     ];
     err.chain().any(|cause| {
         cause.downcast_ref::<windows::core::Error>().is_some_and(|e| CODES.contains(&(e.code().0 as u32)))
