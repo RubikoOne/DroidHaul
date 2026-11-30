@@ -1202,6 +1202,12 @@ impl App {
             self.chosen_mode = None;
             self.settings.save();
         }
+        let remember = ui
+            .checkbox(&mut self.settings.remember_folders, "Open the last folders at startup")
+            .on_hover_text("Untick to always start at This PC and the device root. The last folders are not saved.");
+        if remember.changed() {
+            self.settings.save();
+        }
         if ui.checkbox(&mut self.settings.check_updates, "Check for updates at startup").changed() {
             self.settings.save();
         }

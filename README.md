@@ -77,7 +77,9 @@ icon).
 | F5 | Refresh |
 | Tab | Switch panes |
 
-Settings are saved in `%APPDATA%\DroidCopy\settings.txt`.
+Settings are saved in `%APPDATA%\DroidCopy\settings.txt`. By default DroidCopy
+reopens the folders you last used; untick **Open the last folders at startup** in
+Settings to always start at This PC and the device root instead.
 
 ## Command line
 
