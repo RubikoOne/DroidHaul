@@ -13,11 +13,11 @@ mod theme;
 mod update;
 mod worker;
 
-/// Debug log to stderr when DROIDCOPY_DEBUG is set.
+/// Debug log to stderr when DROIDHAUL_DEBUG is set.
 #[macro_export]
 macro_rules! dlog {
     ($($t:tt)*) => {
-        if std::env::var_os("DROIDCOPY_DEBUG").is_some() {
+        if std::env::var_os("DROIDHAUL_DEBUG").is_some() {
             eprintln!("[{:?}] {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() % 100000, format!($($t)*));
         }
     };
@@ -30,8 +30,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, Color32, Key, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
-use droidcopy::backend::Kind;
-use droidcopy::transfer::{Conflict, Control, Job, Options, Phase, RemoteDir, RemoteItem, Snapshot, Spec};
+use droidhaul::backend::Kind;
+use droidhaul::transfer::{Conflict, Control, Job, Options, Phase, RemoteDir, RemoteItem, Snapshot, Spec};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use pane::{Action, Crumb, Env, Pane, Placeholder, Row, Side};
@@ -43,7 +43,7 @@ fn main() -> eframe::Result {
     update::handle_installer_hooks();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("DroidCopy")
+            .with_title("DroidHaul")
             .with_icon(egui::IconData {
                 rgba: include_bytes!("../../assets/icon-64.rgba").to_vec(),
                 width: 64,
@@ -55,7 +55,7 @@ fn main() -> eframe::Result {
             .with_drag_and_drop(true),
         ..Default::default()
     };
-    eframe::run_native("DroidCopy", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    eframe::run_native("DroidHaul", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
 }
 
 // ---------------------------------------------------------------------------
@@ -184,7 +184,7 @@ impl App {
             drag_outs: Vec::new(),
             next_urgent: false,
             live_refresh: Instant::now(),
-            script: std::env::var("DROIDCOPY_SCRIPT").map(|s| s.split(';').map(|p| p.trim().to_string()).collect()).unwrap_or_default(),
+            script: std::env::var("DROIDHAUL_SCRIPT").map(|s| s.split(';').map(|p| p.trim().to_string()).collect()).unwrap_or_default(),
             script_wait: None,
             inject: VecDeque::new(),
             updater: update::Updater::default(),
@@ -223,7 +223,7 @@ impl App {
     }
 
     /// The USB link of the device that is open.
-    fn current_link(&self) -> Option<droidcopy::usb::Link> {
+    fn current_link(&self) -> Option<droidhaul::usb::Link> {
         let key = &self.conn.as_ref()?.slot;
         self.devices.iter().find(|d| &d.key == key)?.link
     }
@@ -270,7 +270,7 @@ impl App {
         self.next_session += 1;
         let session = worker::connect(id, target.clone(), self.tx.clone(), ctx.clone());
         let root_id = match target.kind() {
-            Kind::Mtp => droidcopy::mtp::ROOT_ID.to_string(),
+            Kind::Mtp => droidhaul::mtp::ROOT_ID.to_string(),
             Kind::Adb => String::new(),
         };
         // Keep the place when switching modes: folder names are the same either way.
@@ -415,7 +415,7 @@ impl App {
             Action::Rename(row) => self.dialog = Some(Dialog::Rename { side, name: row.name.clone(), row }),
             Action::NewFolder => {
                 let taken: Vec<String> = pane.rows().iter().map(|r| r.name.to_lowercase()).collect();
-                let name = droidcopy::transfer::unique_name("New folder", |n| taken.contains(&n.to_lowercase()));
+                let name = droidhaul::transfer::unique_name("New folder", |n| taken.contains(&n.to_lowercase()));
                 self.dialog = Some(Dialog::NewFolder { side, name });
             }
             Action::Reveal(row) => {
@@ -473,8 +473,8 @@ impl App {
             Side::Device => {
                 // Copy it to a temporary folder, then open it from there.
                 let Some(item) = self.remote_item(&row) else { return };
-                let dir = std::env::temp_dir().join("droidcopy-open").join(format!("{}", self.next_job));
-                let file = dir.join(droidcopy::transfer::local_name(&row.name));
+                let dir = std::env::temp_dir().join("droidhaul-open").join(format!("{}", self.next_job));
+                let file = dir.join(droidhaul::transfer::local_name(&row.name));
                 let opts = Options { conflict: Conflict::Replace, ..self.options() };
                 self.next_urgent = true;
                 self.start_job(Spec::Download { sources: vec![item], dest: dir }, opts, Some(file), None);
@@ -648,7 +648,7 @@ impl App {
                     if let Some(c) = &mut self.conn {
                         c.kind = Kind::Mtp;
                         c.state = ConnState::Ready;
-                        c.root_id = droidcopy::mtp::ROOT_ID.to_string();
+                        c.root_id = droidhaul::mtp::ROOT_ID.to_string();
                         // MTP allows one operation at a time: browse through the job thread.
                         c.session.browse = c.session.jobs.clone();
                     }
@@ -676,7 +676,7 @@ impl App {
                     }
                     if let Some((total, free)) = value {
                         for r in self.device.rows_mut().iter_mut().filter(|r| r.key == storage_id) {
-                            r.note = format!("{} free of {}", droidcopy::human_size(free), droidcopy::human_size(total));
+                            r.note = format!("{} free of {}", droidhaul::human_size(free), droidhaul::human_size(total));
                         }
                     }
                 }
@@ -697,13 +697,13 @@ impl App {
         }
     }
 
-    fn on_device_listing(&mut self, result: Result<Vec<droidcopy::backend::Entry>, String>) {
+    fn on_device_listing(&mut self, result: Result<Vec<droidhaul::backend::Entry>, String>) {
         let at_root = self.device.crumbs.is_empty();
         match result {
             Ok(entries) => {
                 let mut rows: Vec<Row> = entries
                     .into_iter()
-                    .filter(|e| !e.name.ends_with(droidcopy::transfer::PART_SUFFIX))
+                    .filter(|e| !e.name.ends_with(droidhaul::transfer::PART_SUFFIX))
                     .map(Row::from_entry)
                     .collect();
                 if at_root {
@@ -776,7 +776,7 @@ impl App {
     }
 
     // -----------------------------------------------------------------------
-    // Scripted runs for testing: DROIDCOPY_SCRIPT="local=C:\x;device=Internal shared storage/Download;
+    // Scripted runs for testing: DROIDHAUL_SCRIPT="local=C:\x;device=Internal shared storage/Download;
     // select=all@local;copy=local;wait=jobs;shot=out.png;exit"
 
     fn run_script(&mut self, ctx: &egui::Context) {
@@ -1121,7 +1121,7 @@ impl App {
 
             // USB link speed, so slow copies have an explanation.
             if let Some(link) = self.current_link() {
-                let slower = link.held_back() || (link.speed < droidcopy::usb::Speed::Super && link.device_usb3);
+                let slower = link.held_back() || (link.speed < droidhaul::usb::Speed::Super && link.device_usb3);
                 let (fill, color, text) = if slower {
                     (pal.chip, pal.warning, format!("{}  {}", icon::WARNING, link.summary()))
                 } else {
@@ -1151,7 +1151,7 @@ impl App {
                     ui.add_space(4.0);
                     let label = format!("{}  Update to {version}", icon::ARROW_UP);
                     let resp = theme::chip(ui, &label, pal.accent_bg, pal.accent_text)
-                        .on_hover_text("Restart DroidCopy to install the new version. It also installs by itself when you close DroidCopy.");
+                        .on_hover_text("Restart DroidHaul to install the new version. It also installs by itself when you close DroidHaul.");
                     if resp.clicked() {
                         if self.active_jobs() > 0 {
                             self.toast("Wait for the transfers to finish before restarting", true);
@@ -1166,7 +1166,7 @@ impl App {
                     ui.add_space(8.0);
                     let used = 1.0 - free as f32 / total.max(1) as f32;
                     theme::progress_bar(ui, 80.0, used, if used > 0.9 { pal.danger } else { pal.accent });
-                    ui.label(egui::RichText::new(format!("{} free of {}", droidcopy::human_size(free), droidcopy::human_size(total))).size(SMALL).color(pal.text2));
+                    ui.label(egui::RichText::new(format!("{} free of {}", droidhaul::human_size(free), droidhaul::human_size(total))).size(SMALL).color(pal.text2));
                 }
             });
         });
@@ -1227,7 +1227,7 @@ impl App {
             });
         }
         ui.add_space(6.0);
-        ui.label(egui::RichText::new(format!("DroidCopy {}", env!("CARGO_PKG_VERSION"))).size(SMALL).color(pal.muted));
+        ui.label(egui::RichText::new(format!("DroidHaul {}", env!("CARGO_PKG_VERSION"))).size(SMALL).color(pal.muted));
     }
 
     fn panes(&mut self, ui: &mut Ui) {
@@ -1343,7 +1343,7 @@ impl App {
                 lines: vec![
                     "It's connected, but only for charging, so its files aren't available yet.".into(),
                     "Unlock it, then tap the USB notification (or Settings → Connected devices → USB) and choose File transfer.".into(),
-                    "DroidCopy notices the change by itself.".into(),
+                    "DroidHaul notices the change by itself.".into(),
                 ],
                 busy: true,
             }),
@@ -1461,7 +1461,7 @@ impl App {
                         t += &format!(" over {}", link.speed.label());
                     }
                     if let Some(eta) = s.eta() {
-                        t += &format!(" · {} left", droidcopy::human_duration(eta));
+                        t += &format!(" · {} left", droidhaul::human_duration(eta));
                     }
                     t
                 }
@@ -1798,14 +1798,14 @@ impl App {
         if sources.is_empty() {
             return None;
         }
-        let temp = std::env::temp_dir().join("droidcopy-drag").join(format!("{}-{}", std::process::id(), self.next_job));
+        let temp = std::env::temp_dir().join("droidhaul-drag").join(format!("{}-{}", std::process::id(), self.next_job));
         if std::fs::create_dir_all(&temp).is_err() {
             return None;
         }
         // Placeholders so drop targets that look before the drop see real paths.
         let mut files = Vec::new();
         for s in &sources {
-            let p = temp.join(droidcopy::transfer::local_name(&s.entry.name));
+            let p = temp.join(droidhaul::transfer::local_name(&s.entry.name));
             let _ = if s.entry.is_dir { std::fs::create_dir_all(&p) } else { std::fs::File::create(&p).map(|_| ()) };
             files.push(p);
         }

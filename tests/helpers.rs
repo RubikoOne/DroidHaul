@@ -1,7 +1,7 @@
 //! Small pure helpers shared by the CLI and the window.
 
-use droidcopy::transfer::{Conflict, Phase, Snapshot, local_name, numbered, unique_name};
-use droidcopy::{human_duration, human_size};
+use droidhaul::transfer::{Conflict, Phase, Snapshot, local_name, numbered, unique_name};
+use droidhaul::{human_duration, human_size};
 
 #[test]
 fn numbered_names() {

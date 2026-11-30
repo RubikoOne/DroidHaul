@@ -8,16 +8,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use droidcopy::adb::{self, AdbDevice};
-use droidcopy::backend::Backend;
-use droidcopy::human_size as human;
-use droidcopy::mtp::{self, MtpDevice};
-use droidcopy::transfer::{self, Conflict, Job, Options, Phase, RemoteDir, Spec, Step};
+use droidhaul::adb::{self, AdbDevice};
+use droidhaul::backend::Backend;
+use droidhaul::human_size as human;
+use droidhaul::mtp::{self, MtpDevice};
+use droidhaul::transfer::{self, Conflict, Job, Options, Phase, RemoteDir, Spec, Step};
 
 const USAGE: &str = "\
-droidcopy-cli - Android file transfer over MTP or ADB
+droidhaul-cli - Android file transfer over MTP or ADB
 
-Usage: droidcopy-cli [options] <command>
+Usage: droidhaul-cli [options] <command>
 
 Commands:
   devices                         List connected devices (MTP and ADB)
@@ -91,7 +91,7 @@ fn run() -> Result<()> {
     mtp::init_com()?;
 
     if cmd == "usb" {
-        for (name, link) in droidcopy::usb::list_all() {
+        for (name, link) in droidhaul::usb::list_all() {
             let can = match (link.device_usb3, link.port_usb3) {
                 (true, true) => "device and port support USB 3",
                 (true, false) => "device supports USB 3, port does not",
@@ -107,12 +107,12 @@ fn run() -> Result<()> {
     if cmd == "devices" {
         for d in mtp::list_devices()? {
             let kind = if d.is_mtp { "MTP  " } else { "drive" };
-            let link = droidcopy::usb::for_interface(&d.id).map(|l| format!("  {}", l.summary())).unwrap_or_default();
+            let link = droidhaul::usb::for_interface(&d.id).map(|l| format!("  {}", l.summary())).unwrap_or_default();
             println!("{kind}  {}  ({})  serial={}{link}", d.name, d.manufacturer, d.serial.as_deref().unwrap_or("?"));
         }
         if adb::ensure_server() {
             for d in adb::list_devices()? {
-                let link = droidcopy::usb::for_serial(&d.serial).map(|l| format!("  {}", l.summary())).unwrap_or_default();
+                let link = droidhaul::usb::for_serial(&d.serial).map(|l| format!("  {}", l.summary())).unwrap_or_default();
                 println!("ADB    {}  serial={}  [{}]{link}", d.model, d.serial, d.state);
             }
         } else {
@@ -308,7 +308,7 @@ fn run_job(target: &mut Target, dev: &mut Box<dyn Backend>, spec: Spec, opts: Op
 const SMALL_SIZE: usize = 32 * 1024;
 
 fn bench(target: &mut Target, dev: &mut Box<dyn Backend>, device_dir: &str, big_mb: u64, small_count: u32) -> Result<()> {
-    let tag = format!("droidcopy-bench-{}", std::process::id());
+    let tag = format!("droidhaul-bench-{}", std::process::id());
     let tmp = std::env::temp_dir().join(&tag);
     let src = tmp.join("up");
     let down = tmp.join("down");
@@ -372,7 +372,7 @@ fn bench(target: &mut Target, dev: &mut Box<dyn Backend>, device_dir: &str, big_
 /// Push a tree of awkward files, pull it back, compare. Then run the same push again to
 /// check that nothing is copied twice.
 fn torture(target: &mut Target, dev: &mut Box<dyn Backend>, device_dir: &str, opts: Options) -> Result<()> {
-    let tag = format!("droidcopy-torture-{}", std::process::id());
+    let tag = format!("droidhaul-torture-{}", std::process::id());
     let tmp = std::env::temp_dir().join(&tag);
     let root = tmp.join("up").join(&tag);
     let down = tmp.join("down");

@@ -8,7 +8,7 @@ use std::time::{Instant, SystemTime};
 use eframe::egui::{
     self, Align2, Color32, CursorIcon, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
 };
-use droidcopy::backend::Entry;
+use droidhaul::backend::Entry;
 
 use crate::theme::{self, BODY, Pal, SMALL, clipped_text, font, icon, icon_button, paint_checkbox, semibold};
 
@@ -707,11 +707,11 @@ impl Pane {
                 } else {
                     if !row.is_dir {
                         let size_rect = Rect::from_min_max(pos2(cols.size.min.x, r.min.y), pos2(cols.size.max.x, r.max.y));
-                        clipped_text(ui, size_rect, &droidcopy::human_size(row.size), font(SMALL), pal.muted, Align2::RIGHT_CENTER);
+                        clipped_text(ui, size_rect, &droidhaul::human_size(row.size), font(SMALL), pal.muted, Align2::RIGHT_CENTER);
                     }
                     if let Some(date) = cols.date {
                         let date_rect = Rect::from_min_max(pos2(date.min.x, r.min.y), pos2(date.max.x, r.max.y));
-                        let text = droidcopy::transfer::modified_string(row.modified);
+                        let text = droidhaul::transfer::modified_string(row.modified);
                         clipped_text(ui, date_rect, &text, font(SMALL), pal.muted, Align2::LEFT_CENTER);
                     }
                 }
@@ -875,7 +875,7 @@ impl Pane {
             let folders = sel.iter().filter(|r| r.is_dir).count();
             let mut s = format!("{} selected", sel.len());
             if files > 0 {
-                s += &format!(" · {}", droidcopy::human_size(files));
+                s += &format!(" · {}", droidhaul::human_size(files));
             }
             if folders > 0 && folders < sel.len() {
                 s += &format!(" · {folders} folder{}", if folders == 1 { "" } else { "s" });

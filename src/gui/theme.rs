@@ -108,7 +108,7 @@ pub fn install(ctx: &egui::Context) {
     let dark = Pal::dark();
     ctx.style_mut_of(egui::Theme::Light, |s| light.apply(&mut s.visuals));
     ctx.style_mut_of(egui::Theme::Dark, |s| dark.apply(&mut s.visuals));
-    match std::env::var("DROIDCOPY_THEME").as_deref() {
+    match std::env::var("DROIDHAUL_THEME").as_deref() {
         Ok("light") => ctx.set_theme(egui::Theme::Light),
         Ok("dark") => ctx.set_theme(egui::Theme::Dark),
         _ => {}

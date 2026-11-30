@@ -38,10 +38,10 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: DroidCopy-windows-x64
+          name: DroidHaul-windows-x64
           path: |
-            dist/releases/DroidCopy-win-Setup.exe
-            dist/releases/DroidCopy-win-Portable.zip
+            dist/releases/DroidHaul-win-Setup.exe
+            dist/releases/DroidHaul-win-Portable.zip
 
   # Pushing a tag such as v0.2.0 builds the installer and update packages and publishes
   # them as a GitHub release straight away. Installed copies pick it up the next time they
@@ -82,5 +82,5 @@ jobs:
           --repoUrl $env:REPO_URL
           --token $env:GITHUB_TOKEN
           --tag ${{ github.ref_name }}
-          --releaseName "DroidCopy ${{ github.ref_name }}"
+          --releaseName "DroidHaul ${{ github.ref_name }}"
           --publish

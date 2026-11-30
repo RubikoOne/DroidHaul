@@ -12,7 +12,7 @@ use velopack::sources::{FileSource, GithubSource};
 use velopack::{UpdateCheck, UpdateInfo, UpdateManager, VelopackApp};
 
 /// Where releases are published.
-pub const REPO: &str = "https://github.com/RubikoOne/DroidCopy";
+pub const REPO: &str = "https://github.com/RubikoOne/DroidHaul";
 
 /// Velopack's install, update and uninstall hooks. Must run first thing in `main`: when
 /// the installer or updater launches the app with one of its hook arguments, this handles
@@ -31,9 +31,9 @@ impl Updater {
     pub fn spawn_check(&self, ctx: egui::Context) {
         let ready = self.ready.clone();
         std::thread::spawn(move || {
-            // Testing aid: DROIDCOPY_UPDATE_DIR=<folder> reads releases from a local `vpk pack`
+            // Testing aid: DROIDHAUL_UPDATE_DIR=<folder> reads releases from a local `vpk pack`
             // output folder instead of GitHub.
-            let made = match std::env::var_os("DROIDCOPY_UPDATE_DIR") {
+            let made = match std::env::var_os("DROIDHAUL_UPDATE_DIR") {
                 Some(dir) => UpdateManager::new(FileSource::new(dir), None, None),
                 None => UpdateManager::new(GithubSource::new(REPO, None, false), None, None),
             };

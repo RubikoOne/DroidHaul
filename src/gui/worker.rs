@@ -11,10 +11,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use eframe::egui;
-use droidcopy::adb::{self, AdbDevice, AdbInfo};
-use droidcopy::backend::{Backend, Entry, Kind};
-use droidcopy::mtp::{self, MtpDevice};
-use droidcopy::transfer::{Job, Step};
+use droidhaul::adb::{self, AdbDevice, AdbInfo};
+use droidhaul::backend::{Backend, Entry, Kind};
+use droidhaul::mtp::{self, MtpDevice};
+use droidhaul::transfer::{Job, Step};
 
 use crate::pane::Row;
 
@@ -33,7 +33,7 @@ pub struct DeviceSlot {
     pub mtp: Option<MtpInfo>,
     pub adb: Option<AdbInfo>,
     /// How it is attached over USB, when Windows can tell.
-    pub link: Option<droidcopy::usb::Link>,
+    pub link: Option<droidhaul::usb::Link>,
 }
 
 impl DeviceSlot {
@@ -156,9 +156,9 @@ fn run(session: u64, target: Target, main: bool, rx: Receiver<Cmd>, tx: Sender<M
     let mut last_try = Instant::now();
     let mut lost_since: Option<Instant> = None;
     let mut nudged: Option<Instant> = None;
-    // Testing aid: DROIDCOPY_TEST_ADB_DIE=<seconds> makes ADB "stop responding" after that long.
+    // Testing aid: DROIDHAUL_TEST_ADB_DIE=<seconds> makes ADB "stop responding" after that long.
     let started = Instant::now();
-    let die_after = std::env::var("DROIDCOPY_TEST_ADB_DIE").ok().and_then(|v| v.parse::<f32>().ok()).map(Duration::from_secs_f32);
+    let die_after = std::env::var("DROIDHAUL_TEST_ADB_DIE").ok().and_then(|v| v.parse::<f32>().ok()).map(Duration::from_secs_f32);
     let adb_dead = |t: &Target| matches!(t, Target::Adb { .. }) && die_after.is_some_and(|d| started.elapsed() > d);
 
     loop {
@@ -397,8 +397,8 @@ fn scan(adb_available: bool) -> Vec<DeviceSlot> {
         slot.link = slot
             .mtp
             .as_ref()
-            .and_then(|m| droidcopy::usb::for_interface(&m.id))
-            .or_else(|| slot.adb.as_ref().and_then(|a| droidcopy::usb::for_serial(&a.serial)));
+            .and_then(|m| droidhaul::usb::for_interface(&m.id))
+            .or_else(|| slot.adb.as_ref().and_then(|a| droidhaul::usb::for_serial(&a.serial)));
     }
     slots.sort_by(|a, b| a.name.cmp(&b.name).then(a.key.cmp(&b.key)));
     slots

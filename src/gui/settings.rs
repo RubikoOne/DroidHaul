@@ -1,8 +1,8 @@
-//! Preferences kept between runs in `%APPDATA%\DroidCopy\settings.txt` (one `key=value` per line).
+//! Preferences kept between runs in `%APPDATA%\DroidHaul\settings.txt` (one `key=value` per line).
 
 use std::path::PathBuf;
 
-use droidcopy::transfer::Conflict;
+use droidhaul::transfer::Conflict;
 
 #[derive(Clone)]
 pub struct Settings {
@@ -38,7 +38,7 @@ impl Default for Settings {
 }
 
 fn file() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("DroidCopy").join("settings.txt"))
+    std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("DroidHaul").join("settings.txt"))
 }
 
 impl Settings {

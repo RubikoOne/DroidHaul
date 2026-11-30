@@ -14,9 +14,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::SystemTime;
 
 use anyhow::{Result, anyhow, bail};
-use droidcopy::backend::{Backend, Entry, Kind, Progress, SmallFile};
-use droidcopy::mtp::Cancelled;
-use droidcopy::transfer::{self, Job, RemoteDir, RemoteItem, Snapshot, Step};
+use droidhaul::backend::{Backend, Entry, Kind, Progress, SmallFile};
+use droidhaul::mtp::Cancelled;
+use droidhaul::transfer::{self, Job, RemoteDir, RemoteItem, Snapshot, Step};
 
 pub const STORAGE: &str = "Internal shared storage";
 
@@ -252,7 +252,7 @@ impl Backend for FakeDevice {
         let parent = self.parse_dir(dir_id)?;
         let ids: Vec<u64> = self.s.borrow().objs.iter().filter(|(_, o)| o.parent == parent).map(|(id, _)| *id).collect();
         let mut v: Vec<Entry> = ids.into_iter().map(|id| self.entry(id)).collect();
-        droidcopy::backend::sort_entries(&mut v);
+        droidhaul::backend::sort_entries(&mut v);
         Ok(v)
     }
 
@@ -438,7 +438,7 @@ impl TempDir {
     pub fn new(tag: &str) -> TempDir {
         static N: AtomicU32 = AtomicU32::new(0);
         let n = N.fetch_add(1, Ordering::SeqCst);
-        let p = std::env::temp_dir().join(format!("droidcopy-test-{}-{tag}-{n}", std::process::id()));
+        let p = std::env::temp_dir().join(format!("droidhaul-test-{}-{tag}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         TempDir(p)

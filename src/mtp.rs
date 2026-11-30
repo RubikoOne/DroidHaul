@@ -170,7 +170,7 @@ impl MtpDevice {
         unsafe {
             let device: IPortableDevice = CoCreateInstance(&PortableDeviceFTM, None, CLSCTX_INPROC_SERVER)?;
             let info = new_values()?;
-            info.SetStringValue(&WPD_CLIENT_NAME, &HSTRING::from("DroidCopy"))?;
+            info.SetStringValue(&WPD_CLIENT_NAME, &HSTRING::from("DroidHaul"))?;
             info.SetUnsignedIntegerValue(&WPD_CLIENT_MAJOR_VERSION, 0)?;
             info.SetUnsignedIntegerValue(&WPD_CLIENT_MINOR_VERSION, 2)?;
             info.SetUnsignedIntegerValue(&WPD_CLIENT_REVISION, 0)?;

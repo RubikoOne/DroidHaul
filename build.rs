@@ -8,8 +8,8 @@ fn main() {
     }
     let mut res = winresource::WindowsResource::new();
     res.set_icon("assets/icon.ico")
-        .set("ProductName", "DroidCopy")
-        .set("FileDescription", "DroidCopy - Android file transfer over MTP or ADB")
+        .set("ProductName", "DroidHaul")
+        .set("FileDescription", "DroidHaul - Android file transfer over MTP or ADB")
         .set("LegalCopyright", "Copyright (c) 2026 RubikoOne. MIT License.");
     if let Err(e) = res.compile() {
         // Building without the Windows SDK's rc.exe still works, just without an icon.

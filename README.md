@@ -1,11 +1,11 @@
 <p align="center"><img src="assets/icon.png" width="96" alt=""></p>
 
-# DroidCopy
+# DroidHaul
 
 Fast, reliable file transfer between Windows and Android devices, over MTP or ADB.
 
 Copying to and from a phone in Windows Explorer is slow, stalls on big folders, and
-gives up without telling you what was left behind. DroidCopy is a dual-pane file
+gives up without telling you what was left behind. DroidHaul is a dual-pane file
 manager that plans each copy before it starts, retries what fails, checks at the end
 that every file arrived at full size, and picks up where it left off if the cable
 comes loose.
@@ -43,26 +43,26 @@ comes loose.
 - For ADB (optional): USB debugging enabled on the device, and
   [Android platform-tools](https://developer.android.com/tools/releases/platform-tools)
   installed. `adb.exe` is found on `PATH`, in the Android SDK folder, or in
-  `C:\platform-tools`. Without it, DroidCopy uses MTP.
+  `C:\platform-tools`. Without it, DroidHaul uses MTP.
 
 ## Install
 
-Download **DroidCopy-win-Setup.exe** from the
-[Releases page](https://github.com/RubikoOne/DroidCopy/releases/latest) and run
-it. It installs for your user only (no administrator rights needed), adds DroidCopy
+Download **DroidHaul-win-Setup.exe** from the
+[Releases page](https://github.com/RubikoOne/DroidHaul/releases/latest) and run
+it. It installs for your user only (no administrator rights needed), adds DroidHaul
 to the Start menu and the desktop, and can be removed from **Settings → Apps**.
 
-Prefer not to install? **DroidCopy-win-Portable.zip** runs from any folder.
+Prefer not to install? **DroidHaul-win-Portable.zip** runs from any folder.
 
-DroidCopy isn't code-signed, so Windows SmartScreen warns about it the first time.
+DroidHaul isn't code-signed, so Windows SmartScreen warns about it the first time.
 Choose **More info → Run anyway**.
 
 ### Updates
 
-When DroidCopy starts, it checks the Releases page for a newer version and downloads
+When DroidHaul starts, it checks the Releases page for a newer version and downloads
 it in the background. An **Update to x.y.z** button then appears at the top right:
 click it to restart into the new version, or just keep working and the update
-installs when you close DroidCopy. You can turn the check off in Settings (the gear
+installs when you close DroidHaul. You can turn the check off in Settings (the gear
 icon).
 
 ## Using the window
@@ -77,25 +77,25 @@ icon).
 | F5 | Refresh |
 | Tab | Switch panes |
 
-Settings are saved in `%APPDATA%\DroidCopy\settings.txt`. By default DroidCopy
+Settings are saved in `%APPDATA%\DroidHaul\settings.txt`. By default DroidHaul
 reopens the folders you last used; untick **Open the last folders at startup** in
 Settings to always start at This PC and the device root instead.
 
 ## Command line
 
-`droidcopy-cli.exe` sits next to `DroidCopy.exe` (for an installed copy, in
-`%LOCALAPPDATA%\DroidCopy\current`).
+`droidhaul-cli.exe` sits next to `DroidHaul.exe` (for an installed copy, in
+`%LOCALAPPDATA%\DroidHaul\current`).
 
 ```
-droidcopy-cli devices
-droidcopy-cli usb
-droidcopy-cli ls "Internal shared storage/DCIM"
-droidcopy-cli pull "Internal shared storage/DCIM/Camera" D:\Photos
-droidcopy-cli push D:\Music "Internal shared storage/Music"
-droidcopy-cli --adb --verify pull "Internal shared storage/Download" .
+droidhaul-cli devices
+droidhaul-cli usb
+droidhaul-cli ls "Internal shared storage/DCIM"
+droidhaul-cli pull "Internal shared storage/DCIM/Camera" D:\Photos
+droidhaul-cli push D:\Music "Internal shared storage/Music"
+droidhaul-cli --adb --verify pull "Internal shared storage/Download" .
 ```
 
-Run it with no arguments for every command and option. Set `DROIDCOPY_DEBUG=1` to
+Run it with no arguments for every command and option. Set `DROIDHAUL_DEBUG=1` to
 print a debug log.
 
 ## Building from source

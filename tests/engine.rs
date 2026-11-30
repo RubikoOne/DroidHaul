@@ -4,7 +4,7 @@ mod fake;
 
 use std::fs;
 
-use droidcopy::transfer::{Conflict, Job, Options, PART_SUFFIX, Phase, Spec};
+use droidhaul::transfer::{Conflict, Job, Options, PART_SUFFIX, Phase, Spec};
 use fake::{FakeDevice, Fault, STORAGE, TempDir, bytes, run};
 
 const BIG: usize = 9 * 1024 * 1024; // above the engine's temporary-name threshold
@@ -18,12 +18,12 @@ fn no_leftovers(names: &[String]) {
     assert!(parts.is_empty(), "temporary files left behind: {parts:?}");
 }
 
-fn upload(dev: &FakeDevice, sources: Vec<std::path::PathBuf>, dest: &str, o: Options) -> droidcopy::transfer::Snapshot {
+fn upload(dev: &FakeDevice, sources: Vec<std::path::PathBuf>, dest: &str, o: Options) -> droidhaul::transfer::Snapshot {
     let mut job = Job::new(1, Spec::Upload { sources, dest: dev.dir(dest) }, o);
     run(&mut job, dev)
 }
 
-fn download(dev: &FakeDevice, sources: &[&str], dest: &std::path::Path, o: Options) -> droidcopy::transfer::Snapshot {
+fn download(dev: &FakeDevice, sources: &[&str], dest: &std::path::Path, o: Options) -> droidhaul::transfer::Snapshot {
     let sources = sources.iter().map(|p| dev.item(p)).collect();
     let mut job = Job::new(1, Spec::Download { sources, dest: dest.to_path_buf() }, o);
     run(&mut job, dev)
@@ -199,9 +199,9 @@ fn big_upload_interrupted_never_leaves_a_partial_file_under_its_name() {
     let mut job = Job::new(1, Spec::Upload { sources: vec![src], dest: dev.dir(&dir) }, opts(Conflict::SkipSameSize));
     loop {
         match job.step(&dev) {
-            droidcopy::transfer::Step::Continue => {}
-            droidcopy::transfer::Step::Disconnected => break,
-            droidcopy::transfer::Step::Finished => panic!("should have disconnected"),
+            droidhaul::transfer::Step::Continue => {}
+            droidhaul::transfer::Step::Disconnected => break,
+            droidhaul::transfer::Step::Finished => panic!("should have disconnected"),
         }
     }
     // Only the temporary name exists while unplugged.

@@ -1,6 +1,6 @@
-# Builds DroidCopy and packages it with Velopack into dist\releases:
-#   DroidCopy-win-Setup.exe     installer (per user, no admin rights; Start menu + desktop shortcuts)
-#   DroidCopy-win-Portable.zip  runs from any folder, no install
+# Builds DroidHaul and packages it with Velopack into dist\releases:
+#   DroidHaul-win-Setup.exe     installer (per user, no admin rights; Start menu + desktop shortcuts)
+#   DroidHaul-win-Portable.zip  runs from any folder, no install
 #   *.nupkg, releases.*.json    update packages and feed, uploaded to GitHub Releases
 #
 # Usage: pwsh scripts/package.ps1 [-Version 1.2.3]   (default: the version in Cargo.toml)
@@ -18,7 +18,7 @@ if ($LASTEXITCODE) { throw "cargo build failed" }
 $app = 'dist/app'
 Remove-Item -Recurse -Force $app, 'dist/releases' -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $app | Out-Null
-Copy-Item target/release/DroidCopy.exe, target/release/droidcopy-cli.exe, LICENSE, README.md $app
+Copy-Item target/release/DroidHaul.exe, target/release/droidhaul-cli.exe, LICENSE, README.md $app
 
 dotnet tool restore
 if ($LASTEXITCODE) { throw "dotnet tool restore failed" }
@@ -30,14 +30,14 @@ if ($env:GITHUB_TOKEN) {
 }
 
 dotnet vpk pack `
-    --packId DroidCopy `
+    --packId DroidHaul `
     --packVersion $Version `
     --packDir $app `
-    --mainExe DroidCopy.exe `
+    --mainExe DroidHaul.exe `
     --runtime win-x64 `
-    --packTitle DroidCopy `
+    --packTitle DroidHaul `
     --packAuthors RubikoOne `
     --icon assets/icon.ico `
     --outputDir dist/releases
 if ($LASTEXITCODE) { throw "vpk pack failed" }
-Write-Host "Packaged DroidCopy $Version into dist/releases"
+Write-Host "Packaged DroidHaul $Version into dist/releases"

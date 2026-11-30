@@ -1,25 +1,25 @@
 [package]
-name = "droidcopy"
-version = "0.3.0"
+name = "droidhaul"
+version = "0.4.0"
 edition = "2024"
 description = "Fast, reliable file transfer between Windows and Android devices, over MTP or ADB"
 license = "MIT"
-repository = "https://github.com/RubikoOne/DroidCopy"
+repository = "https://github.com/RubikoOne/DroidHaul"
 readme = "README.md"
 keywords = ["android", "mtp", "adb", "file-transfer", "windows"]
 categories = ["command-line-utilities", "filesystem"]
 build = "build.rs"
 
 [lib]
-name = "droidcopy"
+name = "droidhaul"
 path = "src/lib.rs"
 
 [[bin]]
-name = "droidcopy-cli"
+name = "droidhaul-cli"
 path = "src/bin/cli.rs"
 
 [[bin]]
-name = "DroidCopy"
+name = "DroidHaul"
 path = "src/gui/main.rs"
 
 [dependencies]
