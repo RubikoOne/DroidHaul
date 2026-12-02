@@ -47,12 +47,11 @@ pub fn find_adb_exe() -> Option<PathBuf> {
     }
     candidates.push(PathBuf::from("C:/platform-tools/adb.exe"));
     candidates.push(PathBuf::from("C:/Android/platform-tools/adb.exe"));
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent() {
             candidates.push(dir.join("adb.exe"));
             candidates.push(dir.join("platform-tools/adb.exe"));
         }
-    }
     candidates.into_iter().find(|p| p.is_file())
 }
 
@@ -436,8 +435,11 @@ pub struct AdbDevice {
     serial: String,
     sync: RefCell<Option<Sync>>,
     shell_v2: bool,
-    space_cache: RefCell<Vec<(String, Instant, Option<(u64, u64)>)>>,
+    space_cache: RefCell<Vec<CachedSpace>>,
 }
+
+/// Storage ID, when it was read, and (capacity, free).
+type CachedSpace = (String, Instant, Option<(u64, u64)>);
 
 impl AdbDevice {
     pub fn open(serial: &str) -> Result<AdbDevice> {
@@ -586,11 +588,10 @@ impl Backend for AdbDevice {
             let path = join(dir_id, &name);
             let mut e = Self::entry_from(path.clone(), &st);
             // Resolve symlinks so linked folders can be opened.
-            if st.mode & S_IFMT == S_IFLNK {
-                if let Ok(Some(target)) = self.with_sync(|s| s.stat(&path)) {
+            if st.mode & S_IFMT == S_IFLNK
+                && let Ok(Some(target)) = self.with_sync(|s| s.stat(&path)) {
                     e = Self::entry_from(path, &target);
                 }
-            }
             e.name = name;
             entries.push(e);
         }
@@ -615,11 +616,10 @@ impl Backend for AdbDevice {
         if storage_id == ROOT_ID {
             return None;
         }
-        if let Some((_, at, v)) = self.space_cache.borrow().iter().find(|(id, _, _)| id == storage_id) {
-            if at.elapsed() < Duration::from_secs(5) {
+        if let Some((_, at, v)) = self.space_cache.borrow().iter().find(|(id, _, _)| id == storage_id)
+            && at.elapsed() < Duration::from_secs(5) {
                 return *v;
             }
-        }
         let value = self.run(&format!("stat -f -c '%S %b %a' {}", shell_quote(storage_id))).ok().and_then(|out| {
             let n: Vec<u64> = out.split_whitespace().filter_map(|x| x.parse().ok()).collect();
             (n.len() == 3).then(|| (n[0] * n[1], n[0] * n[2]))
@@ -715,11 +715,10 @@ impl Backend for AdbDevice {
                 break;
             }
         }
-        if write_error.is_none() {
-            if let Err(e) = s.flush() {
+        if write_error.is_none()
+            && let Err(e) = s.flush() {
                 write_error = Some(e.into());
             }
-        }
         let mut out = Vec::with_capacity(files.len());
         for (f, path) in files.iter().zip(&paths) {
             match s.read_okay() {

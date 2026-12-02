@@ -757,15 +757,14 @@ impl Job {
 
     fn check_space(&self, dev: &dyn Backend, dest: &RemoteDir) -> Result<()> {
         let need = self.snap.lock().unwrap().total_bytes;
-        if let Some((_, free)) = dev.space(&dest.storage_id) {
-            if need > free {
+        if let Some((_, free)) = dev.space(&dest.storage_id)
+            && need > free {
                 bail!(
                     "not enough space on the device: {} needed, {} free",
                     crate::human_size(need),
                     crate::human_size(free)
                 );
             }
-        }
         Ok(())
     }
 

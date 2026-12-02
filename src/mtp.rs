@@ -279,8 +279,11 @@ struct Partial {
 struct BulkCallback {
     parent: String,
     found: Mutex<(Vec<String>, std::collections::HashMap<String, Partial>)>,
-    done: Mutex<Option<Sender<(HRESULT, Vec<Entry>)>>>,
+    done: Mutex<Option<Sender<BulkResult>>>,
 }
+
+/// How a bulk listing ended, and what it found.
+type BulkResult = (HRESULT, Vec<Entry>);
 
 impl IPortableDevicePropertiesBulkCallback_Impl for BulkCallback_Impl {
     fn OnStart(&self, _context: *const GUID) -> windows::core::Result<()> {
@@ -293,8 +296,8 @@ impl IPortableDevicePropertiesBulkCallback_Impl for BulkCallback_Impl {
         results: windows::core::Ref<IPortableDeviceValuesCollection>,
     ) -> windows::core::Result<()> {
         let results = results.ok()?;
-        let mut count = 0u32;
-        unsafe { results.GetCount(&mut count)? };
+        let count = 0u32;
+        unsafe { results.GetCount(&count)? };
         let mut guard = self.found.lock().unwrap();
         let (order, map) = &mut *guard;
         for i in 0..count {
@@ -584,8 +587,8 @@ impl Backend for MtpDevice {
 
             // Delete reports per-object failures only through the results collection.
             if let Some(results) = results {
-                let mut r = PROPVARIANT::default();
-                if results.GetAt(0, &mut r).is_ok() {
+                let r = PROPVARIANT::default();
+                if results.GetAt(0, &r).is_ok() {
                     let inner = &r.Anonymous.Anonymous;
                     if inner.vt == VT_ERROR && inner.Anonymous.scode < 0 {
                         bail!("device refused to delete it (error {:#010x})", inner.Anonymous.scode);

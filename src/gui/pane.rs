@@ -334,13 +334,12 @@ impl Pane {
         ui.painter().rect_stroke(outer, 10.0, border, StrokeKind::Inside);
 
         // Finish an internal drag that ends over this pane.
-        if let (Some(rows), Some(target)) = (incoming, hover_target) {
-            if ui.input(|i| i.pointer.any_released()) {
+        if let (Some(rows), Some(target)) = (incoming, hover_target)
+            && ui.input(|i| i.pointer.any_released()) {
                 let into = target.and_then(|k| self.rows.iter().find(|r| r.key == k).cloned());
                 actions.push(Action::DropHere { rows, into });
                 egui::DragAndDrop::clear_payload(ui.ctx());
             }
-        }
         // Clicking anywhere in the pane makes it the active one.
         if ui.input(|i| i.pointer.any_pressed()) && ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| outer.contains(p)) {
             actions.push(Action::Focus);
@@ -514,11 +513,10 @@ impl Pane {
             clipped_text(ui, r.shrink2(vec2(5.0, 0.0)), label, f, color, Align2::LEFT_CENTER);
             if resp.clicked() {
                 any_hit = true;
-                if let Some(t) = target {
-                    if !is_last {
+                if let Some(t) = target
+                    && !is_last {
                         actions.push(Action::Navigate(t));
                     }
-                }
             }
             *x += w;
         };
@@ -529,14 +527,14 @@ impl Pane {
             let target = self.crumbs[..first_shown - 1].to_vec();
             draw(first_shown - 1, "…", Some(target), &mut x);
         }
-        for i in first_shown..=last {
+        for (i, item) in items.iter().enumerate().take(last + 1).skip(first_shown) {
             if x >= rect.max.x - 8.0 {
                 break;
             }
             ui.painter().text(pos2(x + sep / 2.0, y), Align2::CENTER_CENTER, icon::CARET_RIGHT, font(11.0), pal.muted);
             x += sep;
             let target = self.crumbs[..i].to_vec();
-            let label = items[i].1.clone();
+            let label = item.1.clone();
             draw(i, &label, Some(target), &mut x);
         }
         ui.ctx().memory_mut(|m| m.data.insert_temp(hit_id, any_hit));
@@ -672,9 +670,7 @@ impl Pane {
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click_and_drag());
                 let is_sel = selected.contains(&row.key);
                 let drop_here = row.is_dir && hover == Some(&Some(row.key.clone()));
-                let bg = if drop_here {
-                    pal.accent_bg
-                } else if is_sel {
+                let bg = if drop_here || is_sel {
                     pal.accent_bg
                 } else if resp.hovered() {
                     pal.hover
@@ -831,12 +827,11 @@ impl Pane {
             actions.push(Action::Delete(rows.clone()));
             ui.close();
         }
-        if self.side == Side::Local && n == 1 {
-            if ui.button(format!("{}  Show in Explorer", icon::FOLDER)).clicked() {
+        if self.side == Side::Local && n == 1
+            && ui.button(format!("{}  Show in Explorer", icon::FOLDER)).clicked() {
                 actions.push(Action::Reveal(rows[0].clone()));
                 ui.close();
             }
-        }
         ui.separator();
         if ui.add_enabled(env.can_modify, egui::Button::new(format!("{}  New folder", icon::FOLDER_PLUS))).clicked() {
             actions.push(Action::NewFolder);
