@@ -417,7 +417,7 @@ mod tests {
 
     #[test]
     fn device_ids() {
-        assert!(is_usb_device(r"USB\VID_18D1&PID_4EE1\3714105H8027BN"));
+        assert!(is_usb_device(r"USB\VID_18D1&PID_4EE1\0123456789ABCDEF"));
         assert!(!is_usb_device(r"USB\VID_18D1&PID_4EE7&MI_00\7&2A8F&0&0000"));
         assert!(!is_usb_device(r"USB\ROOT_HUB30\4&1B2C3D&0&0"));
         assert!(!is_usb_device(r"SWD\WPDBUSENUM\{abc}"));

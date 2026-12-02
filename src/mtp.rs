@@ -109,7 +109,7 @@ pub fn list_devices() -> Result<Vec<DeviceInfo>> {
 
 /// Find the USB serial number behind a WPD interface path.
 ///
-/// A plain MTP device's instance ID ends in the serial (`USB\VID_18D1&PID_4EE1\3714105H8027BN`).
+/// A plain MTP device's instance ID ends in the serial (`USB\VID_18D1&PID_4EE1\0123456789ABCDEF`).
 /// With USB debugging on, the phone becomes a composite device and the MTP interface gets a
 /// generated ID (`...&MI_00\7&2A8F&0&0000`); the serial is then on the parent node.
 fn usb_serial(interface_path: &str) -> Option<String> {
