@@ -38,6 +38,10 @@ impl Default for Settings {
 }
 
 fn file() -> Option<PathBuf> {
+    // A demo neither reads nor overwrites the real preferences.
+    if droidhaul::demo::enabled() {
+        return None;
+    }
     std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("DroidHaul").join("settings.txt"))
 }
 

@@ -95,11 +95,17 @@ struct JobView {
     staging: bool,
 }
 
+// Only one dialog exists at a time, so the size difference between variants costs nothing.
+#[allow(clippy::large_enum_variant)]
 enum Dialog {
     NewFolder { side: Side, name: String },
     Rename { side: Side, row: Row, name: String },
     Delete { side: Side, rows: Vec<Row> },
 }
+
+/// A drag out of the window being staged: the top-level paths, the copy's progress, the
+/// staging folder and the job ID.
+type StagedDrag = (Vec<PathBuf>, Arc<Mutex<Snapshot>>, PathBuf, u64);
 
 struct Toast {
     text: String,
@@ -153,12 +159,11 @@ impl App {
 
         let drops = Arc::new(Mutex::new(dnd::Shared::default()));
         let mut drop_target = None;
-        if let Ok(handle) = cc.window_handle() {
-            if let RawWindowHandle::Win32(h) = handle.as_raw() {
+        if let Ok(handle) = cc.window_handle()
+            && let RawWindowHandle::Win32(h) = handle.as_raw() {
                 let hwnd = windows::Win32::Foundation::HWND(h.hwnd.get() as *mut _);
                 drop_target = dnd::register(hwnd, drops.clone(), cc.egui_ctx.clone()).ok().map(|t| (hwnd, t));
             }
-        }
 
         let settings = Settings::load();
         let mut app = App {
@@ -191,7 +196,7 @@ impl App {
             empty_recheck: Instant::now(),
             settings,
         };
-        if app.settings.check_updates {
+        if app.settings.check_updates && !droidhaul::demo::enabled() {
             app.updater.spawn_check(cc.egui_ctx.clone());
         }
         app.local.show_hidden = app.settings.show_hidden;
@@ -201,7 +206,24 @@ impl App {
             Some(p) => app.local_go(local_crumbs(&p), false),
             None => app.local_go(Vec::new(), false),
         }
+        if droidhaul::demo::enabled() {
+            app.start_demo();
+        }
         app
+    }
+
+    /// Mock data for screenshots: a made-up phone opened at its camera folder, and a scratch
+    /// folder of earlier backups on the PC side, shown as "Pictures › Phone backup".
+    fn start_demo(&mut self) {
+        self.settings.device_path = vec!["Internal storage".into(), "DCIM".into(), "Camera".into()];
+        if let Ok(folder) = droidhaul::demo::make_local_folder() {
+            let pictures = folder.parent().unwrap().to_path_buf();
+            let crumbs = vec![
+                Crumb { key: pictures.display().to_string(), name: "Pictures".into() },
+                Crumb { key: folder.display().to_string(), name: "Phone backup".into() },
+            ];
+            self.local_go(crumbs, false);
+        }
     }
 
     fn toast(&mut self, text: impl Into<String>, error: bool) {
@@ -244,8 +266,8 @@ impl App {
     // Connections
 
     fn preferred_kind(&self, slot: &DeviceSlot) -> Kind {
-        if let Some((key, kind)) = &self.chosen_mode {
-            if key == &slot.key {
+        if let Some((key, kind)) = &self.chosen_mode
+            && key == &slot.key {
                 let possible = match kind {
                     Kind::Adb => slot.adb_ready(),
                     Kind::Mtp => slot.mtp.is_some(),
@@ -254,7 +276,6 @@ impl App {
                     return *kind;
                 }
             }
-        }
         if slot.adb_ready() && (self.settings.prefer_adb || slot.mtp.is_none()) { Kind::Adb } else { Kind::Mtp }
     }
 
@@ -310,12 +331,11 @@ impl App {
                 _ => {}
             }
         }
-        if self.conn.is_none() {
-            if let Some(slot) = self.devices.first().cloned() {
+        if self.conn.is_none()
+            && let Some(slot) = self.devices.first().cloned() {
                 let kind = self.preferred_kind(&slot);
                 self.connect(slot, kind, ctx);
             }
-        }
     }
 
     fn session_id(&self) -> u64 {
@@ -594,11 +614,10 @@ impl App {
         if let Some(dir) = cleanup {
             let _ = std::fs::remove_dir_all(dir);
         }
-        if let Some(file) = open_after {
-            if snap.phase == Phase::Done && file.exists() {
+        if let Some(file) = open_after
+            && snap.phase == Phase::Done && file.exists() {
                 local::open(&file);
             }
-        }
         if snap.failed_files > 0 {
             self.toast(snap.summary.clone(), true);
             self.strip_open = true;
@@ -902,9 +921,9 @@ impl App {
                 let mut name = arg;
                 for part in arg.split('+') {
                     match part.to_lowercase().as_str() {
-                        "ctrl" => modifiers = modifiers | egui::Modifiers::COMMAND,
-                        "shift" => modifiers = modifiers | egui::Modifiers::SHIFT,
-                        "alt" => modifiers = modifiers | egui::Modifiers::ALT,
+                        "ctrl" => modifiers |= egui::Modifiers::COMMAND,
+                        "shift" => modifiers |= egui::Modifiers::SHIFT,
+                        "alt" => modifiers |= egui::Modifiers::ALT,
                         _ => name = part,
                     }
                 }
@@ -1280,11 +1299,10 @@ impl App {
 
         // Middle column: the two copy arrows; dragging it resizes the panes.
         let drag = ui.interact(mid, ui.id().with("splitter"), Sense::drag());
-        if drag.dragged() {
-            if let Some(p) = drag.interact_pointer_pos() {
+        if drag.dragged()
+            && let Some(p) = drag.interact_pointer_pos() {
                 self.settings.split = ((p.x - full.min.x - mid_w / 2.0) / (full.width() - mid_w)).clamp(0.25, 0.75);
             }
-        }
         if drag.hovered() || drag.dragged() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
         }
@@ -1301,8 +1319,8 @@ impl App {
         }
 
         // A floating label while dragging rows.
-        if let Some(payload) = egui::DragAndDrop::payload::<pane::DragRows>(ui.ctx()) {
-            if let Some(p) = ui.ctx().pointer_hover_pos() {
+        if let Some(payload) = egui::DragAndDrop::payload::<pane::DragRows>(ui.ctx())
+            && let Some(p) = ui.ctx().pointer_hover_pos() {
                 let n = payload.rows.len();
                 let text = if n == 1 { format!("Copy '{}'", payload.rows[0].name) } else { format!("Copy {n} items") };
                 let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("drag-label")));
@@ -1311,7 +1329,6 @@ impl App {
                 painter.rect_filled(r, 12.0, pal.accent);
                 painter.galley(r.min + vec2(9.0, 5.0), galley, pal.on_accent);
             }
-        }
 
         for a in local_actions {
             self.pane_action(Side::Local, a);
@@ -1494,11 +1511,10 @@ impl App {
                     j.show_details = true;
                 }
             }
-            if primary {
-                if icon_button(ui, icon::X, "Dismiss", true).clicked() {
+            if primary
+                && icon_button(ui, icon::X, "Dismiss", true).clicked() {
                     self.jobs.retain(|j| j.id != id);
                 }
-            }
         }
     }
 
@@ -1793,7 +1809,7 @@ impl App {
 
     /// Start copying device rows into a fresh staging folder for a drag out of the window.
     /// Returns the staged top-level paths, the copy's progress, the folder and the job ID.
-    fn stage_drag(&mut self, rows: Vec<Row>) -> Option<(Vec<PathBuf>, Arc<Mutex<Snapshot>>, PathBuf, u64)> {
+    fn stage_drag(&mut self, rows: Vec<Row>) -> Option<StagedDrag> {
         let sources: Vec<RemoteItem> = rows.iter().filter_map(|r| self.remote_item(r)).collect();
         if sources.is_empty() {
             return None;

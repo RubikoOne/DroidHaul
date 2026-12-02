@@ -64,6 +64,7 @@ impl Target {
                 adb::ensure_server();
                 Ok(Box::new(AdbDevice::open(serial)?))
             }
+            Target::Mtp(info) if info.id == droidhaul::demo::DEMO_ID => Ok(Box::new(droidhaul::demo::DemoDevice)),
             Target::Mtp(info) => match MtpDevice::open(&info.id) {
                 Ok(d) => Ok(Box::new(d)),
                 Err(first) => {
@@ -191,11 +192,10 @@ fn run(session: u64, target: Target, main: bool, rx: Receiver<Cmd>, tx: Sender<M
                 }
                 continue;
             }
-            if dev.is_none() {
-                if let Ok(d) = target.open() {
+            if dev.is_none()
+                && let Ok(d) = target.open() {
                     dev = Some(d);
                 }
-            }
             let lost = match &dev {
                 Some(d) => handle(&**d, cmd, session, &send),
                 None => {
@@ -246,8 +246,8 @@ fn run(session: u64, target: Target, main: bool, rx: Receiver<Cmd>, tx: Sender<M
                         adb::reconnect_offline();
                     }
                     // Still nothing: carry on over MTP so the transfers finish.
-                    if since.elapsed() > Duration::from_secs(12) && !jobs.is_empty() {
-                        if let Some(info) = fallback.clone() {
+                    if since.elapsed() > Duration::from_secs(12) && !jobs.is_empty()
+                        && let Some(info) = fallback.clone() {
                             let mtp_target = Target::Mtp(info);
                             if let Ok(d) = mtp_target.open() {
                                 target = mtp_target;
@@ -259,7 +259,6 @@ fn run(session: u64, target: Target, main: bool, rx: Receiver<Cmd>, tx: Sender<M
                                 send(Msg::SwitchedToMtp { session });
                             }
                         }
-                    }
                 }
             }
             continue;
@@ -366,6 +365,11 @@ pub fn spawn_watcher(tx: Sender<Msg>, ctx: egui::Context) {
 }
 
 fn scan(adb_available: bool) -> Vec<DeviceSlot> {
+    if droidhaul::demo::enabled() {
+        let info = MtpInfo { id: droidhaul::demo::DEMO_ID.into(), name: droidhaul::demo::DEMO_NAME.into(), serial: None };
+        let link = droidhaul::usb::Link { speed: droidhaul::usb::Speed::Super, device_usb3: true, port_usb3: true };
+        return vec![DeviceSlot { key: "demo".into(), name: info.name.clone(), mtp: Some(info), adb: None, link: Some(link) }];
+    }
     let mtps: Vec<MtpInfo> = mtp::list_devices()
         .unwrap_or_default()
         .into_iter()

@@ -10,6 +10,11 @@ manager that plans each copy before it starts, retries what fails, checks at the
 that every file arrived at full size, and picks up where it left off if the cable
 comes loose.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dark.png">
+  <img src="docs/screenshot-light.png" alt="DroidHaul copying photos from a phone's Camera folder to a folder on the PC, with the USB 3 link speed and copy progress shown">
+</picture>
+
 ## Features
 
 - **Two ways to connect.** Plain MTP (works with any Android phone, nothing to set
@@ -97,6 +102,9 @@ droidhaul-cli --adb --verify pull "Internal shared storage/Download" .
 
 Run it with no arguments for every command and option. Set `DROIDHAUL_DEBUG=1` to
 print a debug log.
+
+Set `DROIDHAUL_DEMO=1` to run the window with a made-up phone and no real devices;
+the screenshots above come from it. It doesn't read or change your settings.
 
 ## Building from source
 

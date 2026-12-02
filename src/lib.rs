@@ -6,6 +6,7 @@
 
 pub mod adb;
 pub mod backend;
+pub mod demo;
 pub mod mtp;
 pub mod transfer;
 pub mod usb;
