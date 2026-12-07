@@ -62,8 +62,13 @@ pub fn ensure_server() -> bool {
         return true;
     }
     let Some(adb) = find_adb_exe() else { return false };
-    let mut cmd = std::process::Command::new(adb);
+    let mut cmd = std::process::Command::new(&adb);
     cmd.arg("start-server");
+    // The server outlives us and keeps its working folder open. Left as ours (the install
+    // folder), it stops Velopack from swapping that folder, and every update rolls back.
+    if let Some(dir) = adb.parent() {
+        cmd.current_dir(dir);
+    }
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
