@@ -92,6 +92,8 @@ pub enum Action {
     NewFolder,
     Reveal(Row),
     DropHere { rows: Vec<Row>, into: Option<Row> },
+    /// Paste files from the clipboard into a folder row, or the open folder.
+    Paste(Option<Row>),
     Focus,
     TypedPath(String),
 }
@@ -116,6 +118,8 @@ pub struct Env<'a> {
     /// An Explorer drag over this pane: `Some(None)` over the list, `Some(Some(key))` over a folder.
     pub external_hover: Option<Option<String>>,
     pub empty_hint: &'a str,
+    /// Files on the clipboard can be pasted into this pane.
+    pub paste: bool,
 }
 
 pub struct Pane {
@@ -632,7 +636,7 @@ impl Pane {
             if hover == Some(&None) {
                 ui.painter().rect_filled(rect.shrink(6.0), 8.0, pal.accent_bg.gamma_multiply(0.6));
             }
-            bg.context_menu(|ui| self.background_menu(ui, env, actions));
+            bg.context_menu(|ui| Self::background_menu(ui, env, actions));
             return;
         }
 
@@ -736,16 +740,7 @@ impl Pane {
                 if bg.clicked() {
                     clicked = Some((usize::MAX, false));
                 }
-                bg.context_menu(|ui| {
-                    if ui.button(format!("{}  New folder", icon::FOLDER_PLUS)).clicked() {
-                        actions.push(Action::NewFolder);
-                        ui.close();
-                    }
-                    if ui.button(format!("{}  Refresh", icon::ARROW_CLOCKWISE)).clicked() {
-                        actions.push(Action::Refresh);
-                        ui.close();
-                    }
-                });
+                bg.context_menu(|ui| Self::background_menu(ui, env, actions));
             }
         });
         self.zones = zones;
@@ -818,6 +813,15 @@ impl Pane {
             actions.push(Action::Copy(rows.clone()));
             ui.close();
         }
+        if env.paste {
+            let can = env.can_receive && crate::paste::has_files();
+            let folder = rows.iter().find(|r| n == 1 && r.is_dir).cloned();
+            let label = if folder.is_some() { "Paste into folder" } else { "Paste" };
+            if ui.add_enabled(can, egui::Button::new(format!("{}  {label}", icon::CLIPBOARD))).clicked() {
+                actions.push(Action::Paste(folder));
+                ui.close();
+            }
+        }
         ui.separator();
         if ui.add_enabled(n == 1 && env.can_modify, egui::Button::new(format!("{}  Rename", icon::PENCIL))).clicked() {
             actions.push(Action::Rename(rows[0].clone()));
@@ -839,7 +843,15 @@ impl Pane {
         }
     }
 
-    fn background_menu(&mut self, ui: &mut Ui, env: &Env, actions: &mut Vec<Action>) {
+    fn background_menu(ui: &mut Ui, env: &Env, actions: &mut Vec<Action>) {
+        if env.paste {
+            let can = env.can_receive && crate::paste::has_files();
+            if ui.add_enabled(can, egui::Button::new(format!("{}  Paste", icon::CLIPBOARD))).clicked() {
+                actions.push(Action::Paste(None));
+                ui.close();
+            }
+            ui.separator();
+        }
         if ui.add_enabled(env.can_modify, egui::Button::new(format!("{}  New folder", icon::FOLDER_PLUS))).clicked() {
             actions.push(Action::NewFolder);
             ui.close();

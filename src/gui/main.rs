@@ -7,6 +7,7 @@ mod dnd;
 mod dragout;
 mod local;
 mod pane;
+mod paste;
 mod settings;
 mod shot;
 mod theme;
@@ -26,6 +27,7 @@ macro_rules! dlog {
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -142,6 +144,8 @@ struct App {
     /// When the panes were last refreshed to show a running transfer's progress.
     live_refresh: Instant,
     drop_target: Option<(windows::Win32::Foundation::HWND, windows::Win32::System::Ole::IDropTarget)>,
+    /// Set when Ctrl+V or Shift+Insert is pressed in the window.
+    paste_key: Arc<AtomicBool>,
     script: VecDeque<String>,
     script_wait: Option<Instant>,
     /// Synthetic input for scripted tests, one batch per frame.
@@ -159,10 +163,12 @@ impl App {
 
         let drops = Arc::new(Mutex::new(dnd::Shared::default()));
         let mut drop_target = None;
+        let mut paste_key = Arc::new(AtomicBool::new(false));
         if let Ok(handle) = cc.window_handle()
             && let RawWindowHandle::Win32(h) = handle.as_raw() {
                 let hwnd = windows::Win32::Foundation::HWND(h.hwnd.get() as *mut _);
                 drop_target = dnd::register(hwnd, drops.clone(), cc.egui_ctx.clone()).ok().map(|t| (hwnd, t));
+                paste_key = paste::watch_shortcut(hwnd, cc.egui_ctx.clone());
             }
 
         let settings = Settings::load();
@@ -186,6 +192,7 @@ impl App {
             toasts: Vec::new(),
             drops,
             drop_target,
+            paste_key,
             drag_outs: Vec::new(),
             next_urgent: false,
             live_refresh: Instant::now(),
@@ -431,6 +438,7 @@ impl App {
                 let from = if side == Side::Device { Side::Local } else { Side::Device };
                 self.copy(from, rows, into);
             }
+            Action::Paste(into) => self.paste(into),
             Action::Delete(rows) => self.dialog = Some(Dialog::Delete { side, rows }),
             Action::Rename(row) => self.dialog = Some(Dialog::Rename { side, name: row.name.clone(), row }),
             Action::NewFolder => {
@@ -794,6 +802,41 @@ impl App {
         }
     }
 
+    /// Copy the files on the clipboard to the device: into a folder row, or the open folder.
+    fn paste(&mut self, into: Option<Row>) {
+        if !self.ready() {
+            self.toast("Connect the device first", true);
+            return;
+        }
+        let Some(dest) = self.remote_dest(into.as_ref()) else {
+            self.toast("Open a storage or folder on the device first", true);
+            return;
+        };
+        match paste::read() {
+            Ok(Some((sources, temp))) => {
+                if self.start_job(Spec::Upload { sources, dest }, self.options(), None, temp.clone()).is_none()
+                    && let Some(t) = temp {
+                        let _ = std::fs::remove_dir_all(t);
+                    }
+            }
+            Ok(None) => self.toast("There are no copied files to paste", false),
+            Err(e) => self.toast(format!("Couldn't read the copied files: {e:#}"), true),
+        }
+    }
+
+    /// Ctrl+V or Shift+Insert outside a text field pastes files into the device pane.
+    fn paste_shortcut(&mut self, ctx: &egui::Context) {
+        if !self.paste_key.swap(false, Ordering::SeqCst) || self.dialog.is_some() || ctx.wants_keyboard_input() {
+            return;
+        }
+        match self.active {
+            Side::Device => self.paste(None),
+            // Only the device can receive files from the PC; say where to paste instead.
+            Side::Local if paste::has_files() => self.toast("To copy these files to the device, click the device pane and paste there", false),
+            Side::Local => {}
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Scripted runs for testing: DROIDHAUL_SCRIPT="local=C:\x;device=Internal shared storage/Download;
     // select=all@local;copy=local;wait=jobs;shot=out.png;exit"
@@ -862,6 +905,8 @@ impl App {
             }
             "sleep" => self.script_wait = Some(Instant::now() + Duration::from_secs_f32(arg.parse().unwrap_or(1.0))),
             "open" => self.strip_open = true,
+            // As if Ctrl+V was pressed (the shortcut hook itself needs a real keystroke).
+            "paste" => self.paste_key.store(true, Ordering::SeqCst),
             // Drop files as if dragged from Explorer: olesim=x,y,path|path...
             // Take the checked device items like an async Explorer drop would: dragsim=<folder>
             "dragsim" => {
@@ -1049,6 +1094,7 @@ impl eframe::App for App {
         self.drag_out_of_window(ctx);
         self.tidy_drag_outs();
         self.global_keys(ctx);
+        self.paste_shortcut(ctx);
 
         self.refresh_destinations();
         // Switching to "File transfer" resets the device's MTP session; asking again notices
@@ -1277,6 +1323,7 @@ impl App {
             placeholder: None,
             external_hover: ext_for(Side::Local),
             empty_hint: "",
+            paste: false,
         };
         let device_env = Env {
             title_icon: if device_name.to_lowercase().contains("tab") { icon::DEVICE_TABLET } else { icon::DEVICE_MOBILE },
@@ -1289,7 +1336,8 @@ impl App {
             active: self.active == Side::Device,
             placeholder: device_placeholder,
             external_hover: ext_for(Side::Device),
-            empty_hint: "Drop files here to copy them to the device",
+            empty_hint: "Drop or paste files here to copy them to the device",
+            paste: true,
         };
 
         let mut local_ui = ui.new_child(egui::UiBuilder::new().max_rect(left));
@@ -1391,7 +1439,7 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.set_height(28.0);
                             ui.label(egui::RichText::new(icon::INFO).color(pal.muted));
-                            ui.label(egui::RichText::new("Check files on either side, then press an arrow or drag them across. You can also drop files here from Explorer.").size(SMALL).color(pal.muted));
+                            ui.label(egui::RichText::new("Check files on either side, then press an arrow or drag them across. You can also drop or paste (Ctrl+V) files from Explorer into the device pane.").size(SMALL).color(pal.muted));
                         });
                     }
                     Some(id) => {
@@ -1731,6 +1779,7 @@ impl App {
                 placeholder: None,
                 external_hover: None,
                 empty_hint: "",
+                paste: self.active == Side::Device,
             },
             Side::Device => Env {
                 title_icon: icon::DEVICE_TABLET,
@@ -1744,6 +1793,7 @@ impl App {
                 placeholder: self.device_placeholder(),
                 external_hover: None,
                 empty_hint: "",
+                paste: self.active == Side::Device,
             },
         };
         match self.active {

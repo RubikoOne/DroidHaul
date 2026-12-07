@@ -119,7 +119,7 @@ fn formatetc(format: u16, index: i32, tymed: i32) -> FORMATETC {
     FORMATETC { cfFormat: format, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: index, tymed: tymed as u32 }
 }
 
-fn descriptor_format() -> u16 {
+pub fn descriptor_format() -> u16 {
     unsafe { RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW) as u16 }
 }
 
@@ -127,7 +127,7 @@ fn contents_format() -> u16 {
     unsafe { RegisterClipboardFormatW(CFSTR_FILECONTENTS) as u16 }
 }
 
-fn offers(data: &IDataObject, format: u16) -> bool {
+pub fn offers(data: &IDataObject, format: u16) -> bool {
     unsafe { data.QueryGetData(&formatetc(format, -1, TYMED_HGLOBAL.0)) == S_OK }
 }
 
@@ -239,7 +239,7 @@ impl IDropTarget_Impl for Target_Impl {
 }
 
 /// Paths of the dropped items. Virtual files are extracted to a temporary folder first.
-fn read_drop(data: &IDataObject) -> anyhow::Result<(Vec<PathBuf>, Option<PathBuf>)> {
+pub fn read_drop(data: &IDataObject) -> anyhow::Result<(Vec<PathBuf>, Option<PathBuf>)> {
     if offers(data, CF_HDROP.0) {
         return Ok((hdrop_paths(data)?, None));
     }

@@ -18,6 +18,7 @@ pub mod icon {
     pub const CARET_UP: &str = "\u{E13C}";
     pub const CHECK: &str = "\u{E182}";
     pub const CHECK_CIRCLE: &str = "\u{E184}";
+    pub const CLIPBOARD: &str = "\u{E196}";
     pub const DESKTOP: &str = "\u{E560}";
     pub const DEVICE_MOBILE: &str = "\u{E1E0}";
     pub const DEVICE_TABLET: &str = "\u{E1E6}";

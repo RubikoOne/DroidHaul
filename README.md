@@ -33,6 +33,9 @@ comes loose.
   Ctrl+Enter or by dragging between the panes.
 - **Drag and drop with Explorer** in both directions, including files from inside
   zip archives.
+- **Copy and paste from Explorer.** Copy files in Explorer (or any file manager),
+  then press Ctrl+V in the device pane or right-click and choose **Paste**.
+  Right-clicking a device folder offers **Paste into folder**.
 - **Transfer strip** with progress, speed, ETA, pause, cancel and retry.
 - **Shows the USB link** (USB 2.0, USB 3 at 5 Gb/s...) next to the device, and
   explains what limits the speed, such as a USB 2.0 cable on a phone and PC that
