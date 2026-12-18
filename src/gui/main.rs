@@ -3,6 +3,7 @@
 // Release builds have no console window; debug builds keep one for log output.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod backup;
 mod dnd;
 mod dragout;
 mod local;
@@ -97,6 +98,8 @@ struct JobView {
     staging: bool,
     /// A clipboard copy that waits, paused and out of sight, until something pastes.
     standby: bool,
+    /// A run of this saved backup (its ID): what it copies goes on its record.
+    backup: Option<String>,
 }
 
 /// Device files on the clipboard, copied into a staging folder when something pastes them.
@@ -198,6 +201,8 @@ struct App {
     clip_check: Instant,
     /// The next job starts paused (a clipboard copy waiting for a paste).
     next_paused: bool,
+    /// The next job is a run of this saved backup, leaving out the files it already copied.
+    next_backup: Option<(String, std::collections::HashSet<String>)>,
 }
 
 impl App {
@@ -255,6 +260,7 @@ impl App {
             clip: None,
             clip_check: Instant::now(),
             next_paused: false,
+            next_backup: None,
             settings,
         };
         sweep_old_clip_folders();
@@ -812,10 +818,14 @@ impl App {
         };
         let id = self.next_job;
         self.next_job += 1;
-        let job = Job::new(id, spec.clone(), opts);
+        let mut job = Job::new(id, spec.clone(), opts);
         if std::mem::take(&mut self.next_paused) {
             job.control.pause();
         }
+        let backup = self.next_backup.take().map(|(backup, known)| {
+            job.backup(known);
+            backup
+        });
         let view = JobView {
             id,
             title: job.title.clone(),
@@ -829,6 +839,7 @@ impl App {
             show_details: false,
             staging: false,
             standby: false,
+            backup,
         };
         let urgent = std::mem::take(&mut self.next_urgent);
         if conn.session.jobs.send(Cmd::Job(Box::new(job), urgent)).is_err() {
@@ -896,6 +907,21 @@ impl App {
         j.done = true;
         let snap = j.snap.lock().unwrap().clone();
         let (open_after, cleanup) = (j.open_after.take(), j.cleanup.take());
+        if let Some(id) = j.backup.clone() {
+            if let Err(e) = backup::remember(&id, &snap.confirmed) {
+                self.toast(format!("Couldn't update the backup's record: {e}"), true);
+            }
+            if snap.phase == Phase::Done
+                && let Some(b) = self.settings.backups.iter_mut().find(|b| b.id == id)
+            {
+                b.last_run = Some(backup::now());
+                self.settings.save();
+            }
+            if snap.phase == Phase::Done && snap.copied_files == 0 && snap.failed_files == 0 {
+                self.toast("Nothing new to back up", false);
+            }
+        }
+        let Some(j) = self.jobs.iter_mut().find(|j| j.id == job) else { return };
         let upload = matches!(j.spec, Spec::Upload { .. } | Spec::Delete { .. } | Spec::Within { .. });
         let staging = j.staging;
         // A move changed the side it came from as well.
@@ -1379,6 +1405,147 @@ impl App {
         }
     }
 
+    /// Save a backup of the open device folder into the open PC folder, and run it.
+    fn create_backup(&mut self) {
+        let (Some(conn), Some(pc)) = (&self.conn, self.local_dest(None)) else { return };
+        let folder: Vec<String> = self.device.crumbs.iter().map(|c| c.name.clone()).collect();
+        if folder.is_empty() {
+            return;
+        }
+        let existing = self.settings.backups.iter().position(|b| b.device_key == conn.slot && same_names(&b.folder, &folder) && same_path(&b.pc, &pc));
+        let index = match existing {
+            Some(i) => i,
+            None => {
+                let b = backup::Backup {
+                    id: backup::new_id(),
+                    device_key: conn.slot.clone(),
+                    device_name: conn.name.clone(),
+                    folder,
+                    pc,
+                    remove_after: false,
+                    last_run: None,
+                };
+                self.settings.backups.push(b);
+                self.settings.save();
+                self.settings.backups.len() - 1
+            }
+        };
+        self.run_backup(index);
+    }
+
+    /// Copy what is new in a saved backup's device folder into its PC folder.
+    fn run_backup(&mut self, index: usize) {
+        let Some(b) = self.settings.backups.get(index).cloned() else { return };
+        if !self.ready() || self.conn.as_ref().is_some_and(|c| c.slot != b.device_key) {
+            self.toast(format!("Connect {} to run this backup", b.device_name), true);
+            return;
+        }
+        if self.jobs.iter().any(|j| !j.done && j.backup.as_deref() == Some(b.id.as_str())) {
+            self.toast("That backup is running already", false);
+            return;
+        }
+        let name = b.folder.last().cloned().unwrap_or_default();
+        let entry = droidhaul::backend::Entry { id: String::new(), name: name.clone(), is_dir: true, size: 0, modified: None };
+        let source = RemoteItem { entry, path: b.folder.clone() };
+        let opts = Options { conflict: Conflict::SkipSameSize, remove_source: b.remove_after, ..self.options() };
+        self.next_backup = Some((b.id.clone(), backup::known(&b.id)));
+        let Some(id) = self.start_job(Spec::Download { sources: vec![source], dest: b.pc.clone() }, opts, None, None) else {
+            self.next_backup = None;
+            return;
+        };
+        if let Some(v) = self.jobs.iter_mut().find(|j| j.id == id) {
+            v.title = format!("Back up {}", b.title());
+        }
+    }
+
+    fn remove_backup(&mut self, index: usize) {
+        if index < self.settings.backups.len() {
+            let b = self.settings.backups.remove(index);
+            backup::forget(&b.id);
+            self.settings.save();
+        }
+    }
+
+    fn backups_ui(&mut self, ui: &mut Ui) {
+        let pal = Pal::of(ui.ctx());
+        ui.set_width(380.0);
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new("Backups").font(semibold(BODY)));
+        ui.label(
+            egui::RichText::new("Each run copies only the files earlier runs haven't, even ones you have since moved on the PC.")
+                .size(SMALL)
+                .color(pal.muted),
+        );
+        ui.add_space(6.0);
+        let current = self.conn.as_ref().map(|c| c.slot.clone());
+        let mut run = None;
+        let mut remove = None;
+        let mut changed = false;
+        for (i, b) in self.settings.backups.iter_mut().enumerate() {
+            let here = current.as_deref() == Some(b.device_key.as_str());
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(b.title()).font(semibold(BODY)).color(if here { pal.text } else { pal.muted }));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if icon_button(ui, icon::TRASH, "Forget this backup (the copies stay)", true).clicked() {
+                        remove = Some(i);
+                    }
+                    if theme::secondary_button(ui, "Back up now", here).on_disabled_hover_text(format!("Connect {}", b.device_name)).clicked() {
+                        run = Some(i);
+                    }
+                });
+            });
+            let from = format!("{} › {}", b.device_name, b.folder.join(" › "));
+            ui.label(egui::RichText::new(format!("{from}  →  {}", b.pc.display())).size(SMALL).color(pal.text2));
+            let last = match b.last_run {
+                Some(t) => format!("Last backed up {}", droidhaul::format_local_time(std::time::UNIX_EPOCH + Duration::from_secs(t))),
+                None => "Not backed up yet".to_string(),
+            };
+            ui.label(egui::RichText::new(last).size(SMALL).color(pal.muted));
+            if ui
+                .checkbox(&mut b.remove_after, egui::RichText::new("Remove from the device once backed up").size(SMALL))
+                .on_hover_text("Each file is deleted from the device only after its copy on the PC has been checked.")
+                .changed()
+            {
+                changed = true;
+            }
+        }
+        if changed {
+            self.settings.save();
+        }
+        ui.separator();
+        let device_folder = self.device.crumbs.last().map(|c| c.name.clone());
+        let pc_folder = self.local_dest(None);
+        let open_names: Vec<String> = self.device.crumbs.iter().map(|c| c.name.clone()).collect();
+        let saved_already = pc_folder.as_ref().is_some_and(|p| {
+            self.settings.backups.iter().any(|b| current.as_deref() == Some(b.device_key.as_str()) && same_names(&b.folder, &open_names) && same_path(&b.pc, p))
+        });
+        match (device_folder, pc_folder) {
+            (Some(_), Some(_)) if saved_already => {}
+            (Some(d), Some(p)) if self.ready() => {
+                let to = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
+                if ui.button(format!("{}  Back up '{d}' to '{to}'", icon::PLUS)).on_hover_text(format!("Copies new files from {d} into {}", p.join(&d).display())).clicked() {
+                    self.create_backup();
+                    ui.close();
+                }
+            }
+            _ => {
+                ui.label(
+                    egui::RichText::new("To add one, open the device folder on the right and the PC folder to keep it in on the left.")
+                        .size(SMALL)
+                        .color(pal.muted),
+                );
+            }
+        }
+        if let Some(i) = run {
+            self.run_backup(i);
+            ui.close();
+        }
+        if let Some(i) = remove {
+            self.remove_backup(i);
+        }
+    }
+
     /// Pinned folders of one side, then (on the device) suggested ones not pinned yet.
     fn pin_list(&self, side: Side) -> Vec<(PinView, PinTarget)> {
         match side {
@@ -1622,6 +1789,13 @@ impl App {
                 self.open_pin(side_of(side), n.parse().unwrap_or(0));
             }
             "pastelocal" => self.paste_local(None),
+            "backupnew" => self.create_backup(),
+            "backuprun" => self.run_backup(arg.parse().unwrap_or(0)),
+            "backupremove" => {
+                if let Some(b) = self.settings.backups.get_mut(arg.parse::<usize>().unwrap_or(0)) {
+                    b.remove_after = true;
+                }
+            }
             // Grid of thumbnails on or off: grid=device:on
             "grid" => {
                 let (side, on) = arg.split_once(':').unwrap_or((arg, "on"));
@@ -1987,6 +2161,10 @@ impl App {
                 egui::Popup::from_toggle_button_response(&gear)
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .show(|ui| self.settings_ui(ui));
+                let backups = icon_button(ui, icon::ARCHIVE, "Backups", true);
+                egui::Popup::from_toggle_button_response(&backups)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| self.backups_ui(ui));
                 if let Some(version) = self.updater.ready_version() {
                     ui.add_space(4.0);
                     let label = format!("{}  Update to {version}", icon::ARROW_UP);

@@ -767,3 +767,55 @@ fn relay_survives_a_disconnect() {
     assert!(relay_folder_gone(job));
     no_leftovers(&dev.all_names());
 }
+
+// ---------------------------------------------------------------------------
+// Backups: only files earlier runs haven't copied
+
+fn by_path(path: &str) -> droidhaul::transfer::RemoteItem {
+    let names: Vec<String> = path.split('/').map(String::from).collect();
+    let entry = droidhaul::backend::Entry { id: String::new(), name: names.last().unwrap().clone(), is_dir: true, size: 0, modified: None };
+    droidhaul::transfer::RemoteItem { entry, path: names }
+}
+
+fn backup(dev: &FakeDevice, folder: &str, dest: &std::path::Path, known: &std::collections::HashSet<String>) -> droidhaul::transfer::Snapshot {
+    let mut job = Job::new(1, Spec::Download { sources: vec![by_path(folder)], dest: dest.to_path_buf() }, opts(Conflict::SkipSameSize));
+    job.backup(known.clone());
+    run(&mut job, dev)
+}
+
+#[test]
+fn backups_copy_only_what_earlier_runs_did_not() {
+    let dev = FakeDevice::new();
+    let camera = format!("{STORAGE}/DCIM/Camera");
+    dev.put_file(&format!("{camera}/a.jpg"), &bytes(1000, 1));
+    dev.put_file(&format!("{camera}/b.jpg"), &bytes(2000, 2));
+    let pc = TempDir::new("backup");
+    let mut known = std::collections::HashSet::new();
+
+    let first = backup(&dev, &camera, pc.path(), &known);
+    assert_eq!((first.copied_files, first.failed_files), (2, 0), "{:?}", first.problems);
+    assert_eq!(first.confirmed, vec![("Camera/a.jpg".to_string(), 1000), ("Camera/b.jpg".to_string(), 2000)]);
+    for (shown, size) in &first.confirmed {
+        known.insert(droidhaul::transfer::known_key(shown, *size));
+    }
+
+    // The user sorts a.jpg into another folder; the phone takes a new photo.
+    fs::remove_file(pc.path().join("Camera/a.jpg")).unwrap();
+    dev.put_file(&format!("{camera}/c.jpg"), &bytes(3000, 3));
+    let second = backup(&dev, &camera, pc.path(), &known);
+
+    assert_eq!((second.copied_files, second.known_skipped), (1, 2), "{}", second.summary);
+    assert!(second.summary.contains("2 backed up before"), "{}", second.summary);
+    assert_eq!(second.confirmed, vec![("Camera/c.jpg".to_string(), 3000)]);
+    assert!(!pc.path().join("Camera/a.jpg").exists(), "a file backed up before isn't copied again");
+    assert_eq!(fs::read(pc.path().join("Camera/c.jpg")).unwrap(), bytes(3000, 3));
+}
+
+#[test]
+fn a_backup_of_a_missing_folder_says_so() {
+    let dev = FakeDevice::new();
+    let pc = TempDir::new("backup-missing");
+    let s = backup(&dev, &format!("{STORAGE}/DCIM/Camera"), pc.path(), &Default::default());
+    assert_eq!(s.phase, Phase::Stopped);
+    assert!(s.summary.contains("isn't on the device"), "{}", s.summary);
+}

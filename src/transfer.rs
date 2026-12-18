@@ -207,6 +207,11 @@ pub struct Snapshot {
     pub retries: u64,
     /// Moves: originals that stayed where they were although their copy is fine.
     pub kept_originals: u64,
+    /// Backups: files left out because an earlier run already copied them.
+    pub known_skipped: u64,
+    /// Backups: every file confirmed at the destination in this run, as (path shown,
+    /// size). Filled in when the job ends.
+    pub confirmed: Vec<(String, u64)>,
     pub summary: String,
 }
 
@@ -361,6 +366,16 @@ pub struct Job {
     /// Relayed files in the temporary folder -> the device item they came from.
     relay_src: HashMap<PathBuf, RemoteItem>,
     relay_count: usize,
+    /// Backups: files copied by earlier runs, as `known_key(path shown, size)`.
+    known: HashSet<String>,
+    /// Report confirmed files in the snapshot when the job ends.
+    track: bool,
+}
+
+/// How a backup remembers a file it has copied: its path below the backed-up folder's
+/// parent, and its size.
+pub fn known_key(shown: &str, size: u64) -> String {
+    format!("{}\t{size}", shown.to_lowercase())
 }
 
 /// Files at least this big go up under a temporary name and are renamed once complete, so
@@ -413,7 +428,16 @@ impl Job {
             no_native: false,
             relay_src: HashMap::new(),
             relay_count: 0,
+            known: HashSet::new(),
+            track: false,
         }
+    }
+
+    /// Make this a backup run: leave out files in `known` (see [`known_key`]), and list
+    /// the files it confirms in [`Snapshot::confirmed`] when it ends.
+    pub fn backup(&mut self, known: HashSet<String>) {
+        self.known = known;
+        self.track = true;
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -659,7 +683,17 @@ impl Job {
         if relay.exists() {
             let _ = fs::remove_dir_all(&relay);
         }
+        let confirmed: Vec<(String, u64)> = if self.track {
+            let mut v: Vec<(String, u64)> = self.confirmed.iter().map(|&i| (self.items[i].shown.clone(), self.items[i].size)).collect();
+            v.sort();
+            v
+        } else {
+            Vec::new()
+        };
         self.update(|s| {
+            if !s.phase.finished() {
+                s.confirmed = confirmed;
+            }
             if s.phase.finished() {
                 return;
             }
@@ -679,6 +713,9 @@ impl Job {
             }
             if s.kept_originals > 0 {
                 parts.push(format!("{} originals kept", s.kept_originals));
+            }
+            if s.known_skipped > 0 {
+                parts.push(format!("{} backed up before", s.known_skipped));
             }
             if s.failed_files > 0 {
                 parts.push(format!("{} FAILED", s.failed_files));
@@ -746,6 +783,14 @@ impl Job {
                 if self.scan.is_empty() && self.items.is_empty() {
                     fs::create_dir_all(&dest).with_context(|| format!("could not create {}", dest.display()))?;
                     for src in sources {
+                        // Known only by its path (a saved backup): find it now.
+                        let src = if src.entry.id.is_empty() {
+                            let entry = find_by_path(dev, &src.path)?
+                                .ok_or_else(|| anyhow!("'{}' isn't on the device", src.path.join("/")))?;
+                            RemoteItem { entry, path: src.path }
+                        } else {
+                            src
+                        };
                         let local = self.local_target(&dest, &src.entry.name);
                         let shown = src.entry.name.clone();
                         if src.entry.is_dir {
@@ -827,6 +872,10 @@ impl Job {
 
     fn add_download(&mut self, item: RemoteItem, dest: PathBuf, shown: String) {
         let size = item.entry.size;
+        if !self.known.is_empty() && self.known.contains(&known_key(&shown, size)) {
+            self.update(|s| s.known_skipped += 1);
+            return;
+        }
         self.items.push(Item { kind: Kind::Download { item, dest }, shown, size });
         self.update(|s| {
             s.total_files += 1;

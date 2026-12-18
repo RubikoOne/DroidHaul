@@ -38,6 +38,10 @@ comes loose.
   Right-clicking a device folder offers **Paste into folder**. It works the other way too:
   press Ctrl+C on device files and paste them in Explorer (they're copied off the device
   when you paste) or in DroidHaul's PC pane.
+- **Backups that copy only what's new.** Open a device folder (say DCIM/Camera) and a PC
+  folder, then choose **Back up** in the Backups menu (the box icon at the top). Each run
+  copies only the files earlier runs haven't, even if you've since moved or renamed them
+  on the PC, and can remove photos from the device once their copies are checked.
 - **Thumbnails.** The grid button above each pane shows photos and videos as a grid of
   thumbnails. On the device they come from the preview each photo carries (a small read,
   not the whole file) or the device's own thumbnails; on the PC from Windows.

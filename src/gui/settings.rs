@@ -27,6 +27,7 @@ pub struct Settings {
     /// Each pane shows a grid of thumbnails rather than a list.
     pub local_grid: bool,
     pub device_grid: bool,
+    pub backups: Vec<crate::backup::Backup>,
 }
 
 impl Default for Settings {
@@ -45,6 +46,7 @@ impl Default for Settings {
             device_pins: Vec::new(),
             local_grid: false,
             device_grid: false,
+            backups: Vec::new(),
         }
     }
 }
@@ -76,6 +78,7 @@ impl Settings {
                 "local_pin" if !value.is_empty() => s.local_pins.push(PathBuf::from(value)),
                 "local_grid" => s.local_grid = value == "1",
                 "device_grid" => s.device_grid = value == "1",
+                "backup" => s.backups.extend(crate::backup::Backup::from_line(value)),
                 "device_pin" => {
                     let names: Vec<String> = value.split('/').filter(|p| !p.is_empty()).map(String::from).collect();
                     if !names.is_empty() {
@@ -115,6 +118,9 @@ impl Settings {
             flag(self.check_updates),
         );
         text += &format!("local_grid={}\ndevice_grid={}\n", flag(self.local_grid), flag(self.device_grid));
+        for b in &self.backups {
+            text += &format!("backup={}\n", b.to_line());
+        }
         for p in &self.local_pins {
             text += &format!("local_pin={}\n", p.display());
         }

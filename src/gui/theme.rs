@@ -60,6 +60,8 @@ pub mod icon {
     pub const STOP_CIRCLE: &str = "\u{E46E}";
     pub const LIST: &str = "\u{E2F0}";
     pub const SQUARES_FOUR: &str = "\u{E464}";
+    pub const ARCHIVE: &str = "\u{E00C}";
+    pub const PLUS: &str = "\u{E3D4}";
     pub const ARROW_SQUARE_OUT: &str = "\u{E5DE}";
 }
 
