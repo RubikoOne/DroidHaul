@@ -108,6 +108,9 @@ icon).
 | Ctrl+Enter | Copy the selection to the other pane |
 | Ctrl+X / Ctrl+C / Ctrl+V | Cut / copy / paste, on the device or with Explorer |
 | Shift+drag | Move instead of copy |
+| Drag from empty space or the Size/Modified columns | Draw a box to select (hold Ctrl to add to the selection) |
+| Alt+Left / Alt+Right, mouse back/forward buttons | Back / forward |
+| Backspace | Up one level |
 | Space / Ctrl+A | Check one / all |
 | Ctrl+F / Ctrl+L | Filter / type a path |
 | Del | Delete (to the Recycle Bin on the PC side) |

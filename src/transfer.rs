@@ -1735,14 +1735,26 @@ impl Write for Compare {
 /// Walk from the device root by names (case-insensitive).
 pub fn find_by_path(dev: &dyn Backend, path: &[String]) -> Result<Option<Entry>> {
     let mut current = dev.root();
-    for name in path {
+    for (depth, name) in path.iter().enumerate() {
         let lower = name.to_lowercase();
-        match dev.list(&current.id)?.into_iter().find(|e| e.name.to_lowercase() == lower) {
-            Some(e) => current = e,
+        let mut entries = dev.list(&current.id)?;
+        match entries.iter().position(|e| e.name.to_lowercase() == lower) {
+            Some(i) => current = entries.swap_remove(i),
+            // The only storage, under the name the other connection gives it.
+            None if depth == 0 && entries.len() == 1 && entries[0].is_dir && looks_like_storage(name) => {
+                current = entries.swap_remove(0);
+            }
             None => return Ok(None),
         }
     }
     Ok(Some(current))
+}
+
+/// Whether a name is likely a storage's: phones call the same one "Internal storage" over
+/// MTP and "Internal shared storage" over ADB, so paths saved in one mode name it differently.
+pub fn looks_like_storage(name: &str) -> bool {
+    let n = name.to_lowercase();
+    ["storage", "card", "internal", "phone"].iter().any(|w| n.contains(w))
 }
 
 /// Resolve a `/`-separated path such as `Internal shared storage/Download`.

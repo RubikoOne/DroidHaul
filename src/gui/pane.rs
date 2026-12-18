@@ -92,6 +92,14 @@ pub struct DragRows {
     pub rows: Vec<Row>,
 }
 
+/// A selection box being dragged out over the list.
+struct Marquee {
+    /// Where the drag began: x on screen, y measured from the top of the list's contents.
+    start: Pos2,
+    /// What was selected before (kept when Ctrl or Shift was held).
+    base: HashSet<String>,
+}
+
 pub enum Action {
     Navigate(Vec<Crumb>),
     Back,
@@ -211,6 +219,12 @@ pub struct Pane {
     scroll_offset: f32,
     view_height: f32,
     path_edit: Option<String>,
+    /// The path field was just opened and should take the focus.
+    focus_path: bool,
+    /// A box being dragged out to select rows.
+    marquee: Option<Marquee>,
+    /// Scroll the list to this offset on the next frame.
+    scroll_to: Option<f32>,
     /// Folder rows and the list area as drop targets, from the last frame.
     pub zones: Vec<(Rect, Option<String>)>,
     pub rect: Rect,
@@ -252,6 +266,9 @@ impl Pane {
             scroll_offset: 0.0,
             view_height: 0.0,
             path_edit: None,
+            focus_path: false,
+            marquee: None,
+            scroll_to: None,
             zones: Vec::new(),
             rect: Rect::NOTHING,
             sizes: HashMap::new(),
@@ -518,6 +535,14 @@ impl Pane {
         if ui.input(|i| i.pointer.any_pressed()) && ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| outer.contains(p)) {
             actions.push(Action::Focus);
         }
+        // The mouse's back and forward buttons.
+        if ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| outer.contains(p)) {
+            if ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Extra1)) {
+                actions.push(Action::Back);
+            } else if ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Extra2)) {
+                actions.push(Action::Forward);
+            }
+        }
         actions
     }
 
@@ -557,6 +582,9 @@ impl Pane {
         if icon_button(ui, icon::ARROW_LEFT, "Back (Alt+Left)", !self.back.is_empty()).clicked() {
             actions.push(Action::Back);
         }
+        if icon_button(ui, icon::ARROW_RIGHT, "Forward (Alt+Right)", !self.forward.is_empty()).clicked() {
+            actions.push(Action::Forward);
+        }
         if icon_button(ui, icon::ARROW_UP, "Up one level (Backspace)", !self.crumbs.is_empty()).clicked() {
             actions.push(Action::Up);
         }
@@ -567,16 +595,33 @@ impl Pane {
         let path_w = (ui.available_width() - tools_w).max(60.0);
         let (path_rect, path_resp) = ui.allocate_exact_size(vec2(path_w, 28.0), Sense::click());
         if let Some(text) = &mut self.path_edit {
-            let mut path_ui = ui.new_child(egui::UiBuilder::new().max_rect(path_rect));
-            let edit = path_ui.add(
-                egui::TextEdit::singleline(text).desired_width(path_rect.width()).font(font(BODY)).margin(vec2(8.0, 5.0)),
-            );
-            edit.request_focus();
+            let mut path_ui = ui.new_child(egui::UiBuilder::new().max_rect(path_rect).id_salt("path-edit"));
+            let output = egui::TextEdit::singleline(text)
+                .id_salt("path-edit")
+                .desired_width(path_rect.width())
+                .font(font(BODY))
+                .margin(vec2(8.0, 5.0))
+                .show(&mut path_ui);
+            let edit = output.response;
+            if self.focus_path {
+                // Take the focus once, with the whole path selected so typing replaces it.
+                self.focus_path = false;
+                edit.request_focus();
+                let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(text.chars().count()));
+                let mut state = output.state;
+                state.cursor.set_char_range(Some(all));
+                state.store(ui.ctx(), edit.id);
+            }
+            // A press anywhere outside the field leaves it, as does Escape or losing focus.
+            let pressed_outside = ui.input(|i| {
+                i.pointer.any_pressed() && i.pointer.press_origin().is_some_and(|p| !path_rect.contains(p))
+            });
             if ui.input(|i| i.key_pressed(Key::Enter)) {
                 actions.push(Action::TypedPath(text.clone()));
                 self.path_edit = None;
-            } else if ui.input(|i| i.key_pressed(Key::Escape)) || edit.lost_focus() {
+            } else if pressed_outside || ui.input(|i| i.key_pressed(Key::Escape)) || edit.lost_focus() {
                 self.path_edit = None;
+                edit.surrender_focus();
             }
         } else {
             self.crumbs_ui(ui, path_rect, env, actions);
@@ -584,7 +629,7 @@ impl Pane {
                 // Clicking the empty part of the path bar switches to typing a path.
                 let clicked_on_crumb = ui.ctx().memory(|m| m.data.get_temp::<bool>(egui::Id::new(("crumb-hit", self.side as u8))).unwrap_or(false));
                 if !clicked_on_crumb {
-                    self.path_edit = Some(self.path_text(env));
+                    self.edit_path(env);
                 }
             }
             if path_resp.hovered() {
@@ -698,6 +743,12 @@ impl Pane {
                 }
             }
         }
+    }
+
+    /// Switch the path bar to typing a path.
+    fn edit_path(&mut self, env: &Env) {
+        self.path_edit = Some(self.path_text(env));
+        self.focus_path = true;
     }
 
     fn path_text(&self, env: &Env) -> String {
@@ -924,6 +975,9 @@ impl Pane {
         let lines = total.div_ceil(per_line);
         self.grid_cols = per_line;
         let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt(("list", self.side as u8));
+        if let Some(off) = self.scroll_to.take() {
+            scroll = scroll.vertical_scroll_offset(off);
+        }
         if self.scroll_to_cursor {
             if let Some(c) = self.cursor {
                 let top = (c / per_line) as f32 * line_h;
@@ -946,11 +1000,19 @@ impl Pane {
         let side = self.side;
         let mut zones = Vec::new();
         let mut want_thumbs: Vec<usize> = Vec::new();
+        // Where the button went down, for telling a file drag from a selection box.
+        let press = ui.input(|i| i.pointer.press_origin());
+        let mut marquee_from: Option<Pos2> = None;
+        // Presses on a grid line between or beside its tiles.
+        let mut gap_marquee: Option<Pos2> = None;
+        let mut gap_click = false;
         // show_rows places rows using the item spacing of the Ui it is given, so zero it here too.
         ui.spacing_mut().item_spacing.y = 0.0;
         let output = scroll.show_rows(ui, line_h, lines, |ui, range| {
-            // What a row or tile does when clicked, dragged or right-clicked.
-            let mut react = |vi: usize, r: Rect, resp: &egui::Response, over_cb: bool, row: &Row| {
+            // What a row or tile does when clicked, dragged or right-clicked. `grab` says the
+            // press was on the item's icon or name: dragging from there (or from anything
+            // selected) moves files; dragging from elsewhere draws a selection box.
+            let mut react = |vi: usize, r: Rect, resp: &egui::Response, over_cb: bool, grab: bool, row: &Row| {
                 if row.is_dir {
                     zones.push((r, Some(row.key.clone())));
                 }
@@ -960,7 +1022,11 @@ impl Pane {
                     clicked = Some((vi, over_cb));
                 }
                 if resp.drag_started() {
-                    drag_from = Some(vi);
+                    if grab || selected.contains(&row.key) {
+                        drag_from = Some(vi);
+                    } else {
+                        marquee_from = press;
+                    }
                 }
                 if resp.secondary_clicked() {
                     menu_for = Some(vi);
@@ -982,7 +1048,13 @@ impl Pane {
             };
             for line in range {
                 if grid {
-                    let (line_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), TILE_H), Sense::hover());
+                    // The line itself takes presses between and beside the tiles.
+                    let (line_rect, line_resp) = ui.allocate_exact_size(vec2(ui.available_width(), TILE_H), Sense::click_and_drag());
+                    if line_resp.drag_started() {
+                        gap_marquee = press;
+                    } else if line_resp.clicked() {
+                        gap_click = true;
+                    }
                     for col in 0..per_line {
                         let vi = line * per_line + col;
                         if vi >= total {
@@ -1041,7 +1113,8 @@ impl Pane {
                             clipped_text(ui, detail_rect, &detail, font(11.0), pal.muted, Align2::CENTER_CENTER);
                         }
                         let resp = resp.on_hover_text(&row.name);
-                        react(vi, card, &resp, over_cb, row);
+                        let grab = press.is_some_and(|p| !cb_hit.contains(p) && (frame.contains(p) || name_rect.expand(2.0).contains(p)));
+                        react(vi, card, &resp, over_cb, grab, row);
                     }
                     continue;
                 }
@@ -1099,21 +1172,35 @@ impl Pane {
                         clipped_text(ui, date_rect, &text, font(SMALL), pal.muted, Align2::LEFT_CENTER);
                     }
                 }
-                react(vi, r, &resp, over_cb, row);
+                let grab = resp.drag_started()
+                    && press.is_some_and(|p| {
+                        let name_w = ui.painter().layout_no_wrap(row.name.clone(), font(BODY), text_color).size().x;
+                        let name_end = (name_rect.min.x + name_w).min(name_rect.max.x) + 8.0;
+                        p.x >= r.min.x + ICON_X - 12.0 && p.x <= name_end
+                    });
+                react(vi, r, &resp, over_cb, grab, row);
             }
         });
+        marquee_from = marquee_from.or(gap_marquee);
+        if gap_click && clicked.is_none() {
+            clicked = Some((usize::MAX, false));
+        }
         // Space below the last row: clicks clear the selection, right-click offers folder actions.
         // show_rows only gives its closure room for the visible rows, so this lives outside it.
         let view_rect = output.inner_rect;
         let rows_bottom = view_rect.min.y - output.state.offset.y + lines as f32 * line_h;
         let rest = Rect::from_min_max(pos2(view_rect.min.x, rows_bottom.max(view_rect.min.y)), view_rect.max);
         if rest.height() > 2.0 {
-            let bg = ui.interact(rest, ui.id().with("list-bg"), Sense::click());
-            if bg.clicked() {
+            let bg = ui.interact(rest, ui.id().with("list-bg"), Sense::click_and_drag());
+            if bg.drag_started() {
+                marquee_from = press;
+            } else if bg.clicked() {
                 clicked = Some((usize::MAX, false));
             }
             bg.context_menu(|ui| Self::background_menu(ui, env, actions));
         }
+        let modifiers = ui.input(|i| i.modifiers);
+        self.marquee_ui(ui, &output, line_h, lines, per_line, marquee_from, modifiers);
         self.zones = zones;
         self.scroll_offset = output.state.offset.y;
         self.view_height = output.inner_rect.height();
@@ -1129,7 +1216,6 @@ impl Pane {
             ui.painter().rect_stroke(rect.shrink(3.0), 8.0, Stroke::new(1.5, pal.accent.gamma_multiply(0.5)), StrokeKind::Inside);
         }
 
-        let modifiers = ui.input(|i| i.modifiers);
         if let Some(vi) = double {
             let row = self.rows[self.view[vi]].clone();
             if row.is_dir {
@@ -1351,6 +1437,90 @@ impl Pane {
         self.cursor = Some(vi);
     }
 
+    /// Start, follow and draw a selection box. Everything it touches is selected, on top
+    /// of the earlier selection when Ctrl or Shift was held as it began.
+    #[allow(clippy::too_many_arguments)]
+    fn marquee_ui(
+        &mut self,
+        ui: &Ui,
+        output: &egui::scroll_area::ScrollAreaOutput<()>,
+        line_h: f32,
+        lines: usize,
+        per_line: usize,
+        begin: Option<Pos2>,
+        modifiers: Modifiers,
+    ) {
+        let view = output.inner_rect;
+        let offset = output.state.offset.y;
+        let to_content = |p: Pos2| pos2(p.x, p.y - view.min.y + offset);
+        if let Some(p) = begin {
+            let base = if modifiers.command || modifiers.shift { self.selected.clone() } else { HashSet::new() };
+            self.marquee = Some(Marquee { start: to_content(p), base });
+        }
+        let Some(m) = &self.marquee else { return };
+        let (down, pos, dt) = ui.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos(), i.stable_dt));
+        let Some(pos) = pos.filter(|_| down) else {
+            self.marquee = None;
+            return;
+        };
+        let area = Rect::from_two_pos(m.start, to_content(pos));
+        let mut selected = m.base.clone();
+        let mut last_hit = None;
+        if lines > 0 {
+            let first = (area.min.y / line_h).floor().max(0.0) as usize;
+            let last = ((area.max.y / line_h).floor().max(0.0) as usize).min(lines - 1);
+            for line in first..=last {
+                for col in 0..per_line {
+                    let vi = line * per_line + col;
+                    if vi >= self.view.len() {
+                        break;
+                    }
+                    let top = line as f32 * line_h;
+                    let item = if self.grid {
+                        Rect::from_min_size(pos2(view.min.x + 4.0 + col as f32 * TILE_W, top), vec2(TILE_W, TILE_H)).shrink(4.0)
+                    } else {
+                        Rect::from_min_max(pos2(view.min.x + 6.0, top), pos2(view.max.x - 6.0, top + line_h))
+                    };
+                    if item.intersects(area) {
+                        selected.insert(self.rows[self.view[vi]].key.clone());
+                        last_hit = Some(vi);
+                    }
+                }
+            }
+        }
+        self.selected = selected;
+        if last_hit.is_some() {
+            self.cursor = last_hit;
+        }
+
+        // Scroll when the pointer goes past the top or bottom edge.
+        let edge = 20.0;
+        let past = if pos.y < view.min.y + edge {
+            pos.y - (view.min.y + edge)
+        } else if pos.y > view.max.y - edge {
+            pos.y - (view.max.y - edge)
+        } else {
+            0.0
+        };
+        if past != 0.0 {
+            let max = (lines as f32 * line_h - view.height()).max(0.0);
+            let next = (offset + past * 14.0 * dt.min(0.1)).clamp(0.0, max);
+            if next != offset {
+                self.scroll_to = Some(next);
+            }
+        }
+        ui.ctx().request_repaint();
+
+        let pal = Pal::of(ui.ctx());
+        let start = pos2(m.start.x, m.start.y - offset + view.min.y);
+        let shown = Rect::from_two_pos(start, pos).intersect(view);
+        if shown.width() > 0.0 && shown.height() > 0.0 {
+            let painter = ui.painter().with_clip_rect(view);
+            painter.rect_filled(shown, 2.0, pal.accent.gamma_multiply(0.12));
+            painter.rect_stroke(shown, 2.0, Stroke::new(1.0, pal.accent.gamma_multiply(0.8)), StrokeKind::Inside);
+        }
+    }
+
     /// Keyboard handling for the active pane, when no text field has focus.
     pub fn keyboard(&mut self, ctx: &egui::Context, env: &Env, actions: &mut Vec<Action>) {
         if env.placeholder.is_some() || self.path_edit.is_some() {
@@ -1465,7 +1635,7 @@ impl Pane {
                     self.focus_filter = true;
                 }
                 Key::N if m.command && m.shift && env.can_modify => actions.push(Action::NewFolder),
-                Key::L if m.command => self.path_edit = Some(self.path_text(env)),
+                Key::L if m.command => self.edit_path(env),
                 Key::C if m.command && !copy => {
                     let rows = self.selected_rows();
                     if !rows.is_empty() {

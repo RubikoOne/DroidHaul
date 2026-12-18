@@ -819,3 +819,17 @@ fn a_backup_of_a_missing_folder_says_so() {
     assert_eq!(s.phase, Phase::Stopped);
     assert!(s.summary.contains("isn't on the device"), "{}", s.summary);
 }
+
+#[test]
+fn paths_saved_under_the_other_modes_storage_name_still_resolve() {
+    // Samsung phones call the storage "Internal storage" over MTP and
+    // "Internal shared storage" over ADB; pins and backups keep the name they were made with.
+    let dev = FakeDevice::new();
+    dev.put_file(&format!("{STORAGE}/DCIM/a.jpg"), &bytes(10, 1));
+    let names = |p: &str| p.split('/').map(String::from).collect::<Vec<_>>();
+    let found = droidhaul::transfer::find_by_path(&dev, &names("Internal storage/DCIM/a.jpg")).unwrap();
+    assert_eq!(found.map(|e| e.name), Some("a.jpg".to_string()));
+    // A first name that isn't a storage's is not taken as one.
+    assert!(droidhaul::transfer::find_by_path(&dev, &names("Elsewhere/DCIM/a.jpg")).unwrap().is_none());
+    assert!(droidhaul::transfer::find_by_path(&dev, &names("Internal storage/DCIM/b.jpg")).unwrap().is_none());
+}

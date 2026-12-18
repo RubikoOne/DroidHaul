@@ -189,6 +189,8 @@ struct App {
     local_space: Option<(u64, u64)>,
     /// The user asked for `pending_path` (a pin or a typed path): say so if part is missing.
     pending_explicit: bool,
+    /// Step into the device's only storage when the start page lists just one (right after connecting).
+    enter_storage: bool,
     /// Bumped when the PC pane changes folder, so folder-size threads for the old one stop.
     local_measure_gen: Arc<AtomicU64>,
     /// Bumped when a PC search starts or stops; the thread of an older one stops.
@@ -254,6 +256,7 @@ impl App {
             ctx: cc.egui_ctx.clone(),
             local_space: None,
             pending_explicit: false,
+            enter_storage: true,
             local_measure_gen: Arc::new(AtomicU64::new(0)),
             local_search_gen: Arc::new(AtomicU64::new(0)),
             local_thumbs: local::spawn_thumbnailer(tx.clone(), cc.egui_ctx.clone()),
@@ -375,6 +378,7 @@ impl App {
         self.conn = Some(Conn { session, slot: slot.key.clone(), name: slot.name.clone(), kind: target.kind(), state: ConnState::Connecting, root_id });
         self.space = None;
         self.pending_path = names.into();
+        self.enter_storage = true;
         self.device.go(Vec::new(), false);
         self.device.clear_history();
     }
@@ -1077,6 +1081,15 @@ impl App {
                             self.pending_path.pop_front();
                             Some(r.clone())
                         }
+                        // One storage, under another name: phones name it differently over MTP
+                        // and ADB ("Internal storage" / "Internal shared storage"). A path that
+                        // leaves the storage out ("DCIM/Camera") starts in it too.
+                        None if at_root && rows.len() == 1 => {
+                            if droidhaul::transfer::looks_like_storage(&name) {
+                                self.pending_path.pop_front();
+                            }
+                            Some(rows[0].clone())
+                        }
                         None => {
                             if self.pending_explicit {
                                 let place = self.device.crumbs.last().map(|c| c.name.clone()).unwrap_or_else(|| self.device_name());
@@ -1086,11 +1099,15 @@ impl App {
                             None
                         }
                     }
-                } else if at_root && rows.len() == 1 {
+                } else if at_root && rows.len() == 1 && self.enter_storage {
+                    // Only right after connecting: going up to the device later must stay there.
                     Some(rows[0].clone())
                 } else {
                     None
                 };
+                if at_root {
+                    self.enter_storage = false;
+                }
                 self.device.set_rows(rows);
                 if self.pending_path.is_empty() {
                     self.pending_explicit = false;
@@ -1874,6 +1891,34 @@ impl App {
                     }
                 }
                 self.script_wait = Some(Instant::now() + Duration::from_millis(400));
+            }
+            // A drag in steps, to look at it half-way: down=x,y  moveto=x,y  up=x,y
+            // The mouse's side buttons: xback=x,y  xforward=x,y
+            "down" | "moveto" | "up" | "xback" | "xforward" => {
+                let n: Vec<f32> = arg.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+                if n.len() == 2 {
+                    let pos = egui::pos2(n[0], n[1]);
+                    let none = egui::Modifiers::NONE;
+                    let button = |pressed, button| egui::Event::PointerButton { pos, button, pressed, modifiers: none };
+                    match cmd {
+                        "down" => self.inject.push_back((vec![button(true, egui::PointerButton::Primary)], none)),
+                        "up" => self.inject.push_back((vec![button(false, egui::PointerButton::Primary)], none)),
+                        "moveto" => {
+                            // Glide there over a few frames, as a hand would.
+                            let from = ctx.input(|i| i.pointer.latest_pos()).unwrap_or(pos);
+                            for k in 1..=6 {
+                                self.inject.push_back((vec![egui::Event::PointerMoved(from + (pos - from) * (k as f32 / 6.0))], none));
+                            }
+                        }
+                        _ => {
+                            let b = if cmd == "xback" { egui::PointerButton::Extra1 } else { egui::PointerButton::Extra2 };
+                            self.inject.push_back((vec![egui::Event::PointerMoved(pos)], none));
+                            self.inject.push_back((vec![button(true, b)], none));
+                            self.inject.push_back((vec![button(false, b)], none));
+                        }
+                    }
+                }
+                self.script_wait = Some(Instant::now() + Duration::from_millis(300));
             }
             // key=ctrl+a, key=delete, key=enter ...
             "key" => {
