@@ -667,8 +667,9 @@ impl Pane {
         let view = &self.view;
         let cursor = self.cursor;
         let mut zones = Vec::new();
+        // show_rows places rows using the item spacing of the Ui it is given, so zero it here too.
+        ui.spacing_mut().item_spacing.y = 0.0;
         let output = scroll.show_rows(ui, ROW_H, total, |ui, range| {
-            ui.spacing_mut().item_spacing.y = 0.0;
             for vi in range {
                 let row = &rows[view[vi]];
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click_and_drag());
@@ -733,16 +734,19 @@ impl Pane {
                     menu_resp = Some(resp.clone());
                 }
             }
-            // Space below the last row: clicks clear the selection, right-click offers folder actions.
-            let rest = ui.available_rect_before_wrap();
-            if rest.height() > 2.0 {
-                let bg = ui.allocate_rect(rest, Sense::click());
-                if bg.clicked() {
-                    clicked = Some((usize::MAX, false));
-                }
-                bg.context_menu(|ui| Self::background_menu(ui, env, actions));
-            }
         });
+        // Space below the last row: clicks clear the selection, right-click offers folder actions.
+        // show_rows only gives its closure room for the visible rows, so this lives outside it.
+        let view_rect = output.inner_rect;
+        let rows_bottom = view_rect.min.y - output.state.offset.y + total as f32 * ROW_H;
+        let rest = Rect::from_min_max(pos2(view_rect.min.x, rows_bottom.max(view_rect.min.y)), view_rect.max);
+        if rest.height() > 2.0 {
+            let bg = ui.interact(rest, ui.id().with("list-bg"), Sense::click());
+            if bg.clicked() {
+                clicked = Some((usize::MAX, false));
+            }
+            bg.context_menu(|ui| Self::background_menu(ui, env, actions));
+        }
         self.zones = zones;
         self.scroll_offset = output.state.offset.y;
         self.view_height = output.inner_rect.height();
