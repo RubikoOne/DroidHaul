@@ -707,6 +707,27 @@ impl Backend for AdbDevice {
         Ok(target)
     }
 
+    fn thumbnail(&self, entry: &Entry) -> Result<Option<crate::thumbs::Encoded>> {
+        use crate::thumbs;
+        // adb has no thumbnails; a photo's start holds the camera's preview.
+        if entry.is_dir || !thumbs::is_image(&entry.name) {
+            return Ok(None);
+        }
+        let whole = entry.size <= thumbs::WHOLE_MAX;
+        let head = if whole {
+            let mut data = Vec::with_capacity(entry.size as usize);
+            self.with_sync(|s| s.recv(&entry.id, &mut data, &mut |_| true))?;
+            data
+        } else {
+            let cmd = format!("exec:head -c {} {}", thumbs::HEAD_BYTES, shell_quote(&entry.id));
+            let mut s = open_service(&self.serial, &cmd)?;
+            let mut data = Vec::new();
+            s.read_to_end(&mut data)?;
+            data
+        };
+        Ok(thumbs::from_head(&entry.name, head, whole))
+    }
+
     fn move_within(&self, entry: &Entry, dest_id: &str, name: &str) -> Result<bool> {
         let target = self.free_target(dest_id, name)?;
         self.run(&format!("mv -- {} {}", shell_quote(&entry.id), shell_quote(&target))).context("could not move it")?;

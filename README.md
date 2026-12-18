@@ -38,6 +38,12 @@ comes loose.
   Right-clicking a device folder offers **Paste into folder**. It works the other way too:
   press Ctrl+C on device files and paste them in Explorer (they're copied off the device
   when you paste) or in DroidHaul's PC pane.
+- **Thumbnails.** The grid button above each pane shows photos and videos as a grid of
+  thumbnails. On the device they come from the preview each photo carries (a small read,
+  not the whole file) or the device's own thumbnails; on the PC from Windows.
+- **Search in subfolders.** Type in the filter box (Ctrl+F) and press Enter to look
+  through the open folder and every folder inside it. Matches show where they are and
+  can be copied, moved or deleted like any other file.
 - **Pinned folders.** Pin the folders you use most (the pin button above each pane) to get
   back to them in one click. The device side also suggests common ones such as Camera and
   Downloads. Device pins are kept by name, so they work over MTP and ADB alike.

@@ -24,6 +24,9 @@ pub struct Settings {
     /// Pinned device folders, as names from the device root (storage first), so they work
     /// over MTP and ADB alike.
     pub device_pins: Vec<Vec<String>>,
+    /// Each pane shows a grid of thumbnails rather than a list.
+    pub local_grid: bool,
+    pub device_grid: bool,
 }
 
 impl Default for Settings {
@@ -40,6 +43,8 @@ impl Default for Settings {
             check_updates: true,
             local_pins: Vec::new(),
             device_pins: Vec::new(),
+            local_grid: false,
+            device_grid: false,
         }
     }
 }
@@ -69,6 +74,8 @@ impl Settings {
                 "check_updates" => s.check_updates = value != "0",
                 "split" => s.split = value.parse().unwrap_or(0.5f32).clamp(0.2, 0.8),
                 "local_pin" if !value.is_empty() => s.local_pins.push(PathBuf::from(value)),
+                "local_grid" => s.local_grid = value == "1",
+                "device_grid" => s.device_grid = value == "1",
                 "device_pin" => {
                     let names: Vec<String> = value.split('/').filter(|p| !p.is_empty()).map(String::from).collect();
                     if !names.is_empty() {
@@ -107,6 +114,7 @@ impl Settings {
             self.split,
             flag(self.check_updates),
         );
+        text += &format!("local_grid={}\ndevice_grid={}\n", flag(self.local_grid), flag(self.device_grid));
         for p in &self.local_pins {
             text += &format!("local_pin={}\n", p.display());
         }

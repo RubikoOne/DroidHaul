@@ -235,6 +235,31 @@ impl Backend for DemoDevice {
         Ok(entry.id.clone())
     }
 
+    /// Made-up previews: a soft gradient per photo, upright or sideways like real ones.
+    fn thumbnail(&self, entry: &Entry) -> Result<Option<crate::thumbs::Encoded>> {
+        use crate::thumbs;
+        if entry.is_dir || !(thumbs::is_image(&entry.name) || thumbs::is_video(&entry.name)) {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(15));
+        let seed = entry.name.bytes().fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
+        let (w, h) = (160u32, 120u32);
+        let base = [(seed % 160 + 60) as f32, (seed / 7 % 160 + 60) as f32, (seed / 49 % 160 + 60) as f32];
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let t = (x + y) as f32 / (w + h) as f32;
+                let sky = y < h / 2;
+                for c in base {
+                    rgba.push(if sky { (c * (0.6 + 0.4 * t)) as u8 } else { (c * 0.45 * (1.2 - t)) as u8 });
+                }
+                rgba.push(255);
+            }
+        }
+        let orientation = if seed % 4 == 0 { 6 } else { 1 };
+        Ok(Some(thumbs::Encoded { bytes: thumbs::bmp(&thumbs::Image { width: w, height: h, rgba }), orientation }))
+    }
+
     fn move_within(&self, entry: &Entry, dest_id: &str, name: &str) -> Result<bool> {
         let mut t = tree().lock().unwrap();
         if t.child(dest_id, name).is_some() {

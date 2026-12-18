@@ -16,7 +16,7 @@ use droidhaul::backend::{Backend, Entry, Kind};
 use droidhaul::mtp::{self, MtpDevice};
 use droidhaul::transfer::{Job, Step};
 
-use crate::pane::Row;
+use crate::pane::{Crumb, Row, SEARCH_MAX_HITS, matches_filter};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MtpInfo {
@@ -93,6 +93,15 @@ pub enum Cmd {
     CancelMeasures,
     /// Put this job at the head of the queue; it starts between the files of the running one.
     Prioritize(u64),
+    /// Look for names matching `query` in folder `id` and everything below it, answered with
+    /// `Msg::SearchHits`. `hidden`: also look inside folders whose names start with a dot.
+    Search { req: u64, id: String, query: String, hidden: bool },
+    CancelSearch,
+    /// Make a thumbnail of a photo or video, answered with `Msg::Thumb`. These wait until
+    /// nothing else is to be done.
+    Thumb { key: String, entry: Entry },
+    /// Drop the thumbnails still waiting (the folder on screen changed).
+    CancelThumbs,
     /// A transfer job; `true` puts it ahead of the queue (it then runs between the
     /// files of whatever job was running).
     Job(Box<Job>, bool),
@@ -112,6 +121,10 @@ pub enum Msg {
     JobDone { job: u64 },
     /// Progress or result of adding up a folder (`session` 0 for a folder on this PC).
     FolderSize { session: u64, key: String, size: FolderSize },
+    /// A thumbnail, or `None` when there is none (`session` 0 for a file on this PC).
+    Thumb { session: u64, key: String, image: Option<droidhaul::thumbs::Image> },
+    /// More matches for a search (`session` 0 for one on this PC).
+    SearchHits { session: u64, req: u64, hits: Vec<Row>, folders: u64, done: bool },
     /// A PC folder's contents, and (total, free) bytes on its drive.
     LocalListing { req: u64, result: Result<Vec<Row>, String>, space: Option<(u64, u64)> },
 }
@@ -131,6 +144,19 @@ struct Measure {
     key: String,
     todo: Vec<String>,
     size: FolderSize,
+    sent: Instant,
+}
+
+/// A device search, one folder listing per turn of the thread's loop.
+struct DeviceSearch {
+    req: u64,
+    query: String,
+    hidden: bool,
+    /// Folders still to list, with the crumbs leading to them from the searched folder.
+    todo: Vec<(Vec<Crumb>, String)>,
+    hits: Vec<Row>,
+    found: usize,
+    folders: u64,
     sent: Instant,
 }
 
@@ -181,6 +207,8 @@ fn run(session: u64, target: Target, main: bool, rx: Receiver<Cmd>, tx: Sender<M
     };
     let mut jobs: VecDeque<Box<Job>> = VecDeque::new();
     let mut measures: VecDeque<Measure> = VecDeque::new();
+    let mut search: Option<DeviceSearch> = None;
+    let mut thumbs: VecDeque<(String, Entry)> = VecDeque::new();
     let mut target = target;
     let mut last_try = Instant::now();
     let mut lost_since: Option<Instant> = None;
@@ -191,7 +219,7 @@ fn run(session: u64, target: Target, main: bool, rx: Receiver<Cmd>, tx: Sender<M
     let adb_dead = |t: &Target| matches!(t, Target::Adb { .. }) && die_after.is_some_and(|d| started.elapsed() > d);
 
     loop {
-        let runnable = dev.is_some() && (!measures.is_empty() || jobs.iter().any(|j| !j.control.paused() || j.control.cancelled()));
+        let runnable = dev.is_some() && (!measures.is_empty() || search.is_some() || !thumbs.is_empty() || jobs.iter().any(|j| !j.control.paused() || j.control.cancelled()));
         let cmd = if runnable {
             match rx.try_recv() {
                 Ok(c) => Some(c),
@@ -227,6 +255,31 @@ fn run(session: u64, target: Target, main: bool, rx: Receiver<Cmd>, tx: Sender<M
                 }
                 Cmd::CancelMeasures => {
                     measures.clear();
+                    continue;
+                }
+                Cmd::Search { req, id, query, hidden } => {
+                    search = Some(DeviceSearch {
+                        req,
+                        query,
+                        hidden,
+                        todo: vec![(Vec::new(), id)],
+                        hits: Vec::new(),
+                        found: 0,
+                        folders: 0,
+                        sent: Instant::now(),
+                    });
+                    continue;
+                }
+                Cmd::CancelSearch => {
+                    search = None;
+                    continue;
+                }
+                Cmd::Thumb { key, entry } => {
+                    thumbs.push_back((key, entry));
+                    continue;
+                }
+                Cmd::CancelThumbs => {
+                    thumbs.clear();
                     continue;
                 }
                 Cmd::Prioritize(id) => {
@@ -319,6 +372,89 @@ fn run(session: u64, target: Target, main: bool, rx: Receiver<Cmd>, tx: Sender<M
             send(Msg::Lost { session });
             continue;
         }
+        // One folder of a search per turn, like measurements.
+        if let Some(sr) = search.as_mut() {
+            let d = dev.as_ref().unwrap();
+            if let Some((rel, id)) = sr.todo.pop() {
+                match d.list(&id) {
+                    Ok(children) => {
+                        sr.folders += 1;
+                        for c in children {
+                            if c.name.ends_with(droidhaul::transfer::PART_SUFFIX) {
+                                continue;
+                            }
+                            let hidden = c.name.starts_with('.');
+                            if c.is_dir && (sr.hidden || !hidden) {
+                                let mut below = rel.clone();
+                                below.push(Crumb { key: c.id.clone(), name: c.name.clone() });
+                                sr.todo.push((below, c.id.clone()));
+                            }
+                            if (sr.hidden || !hidden) && matches_filter(&c.name.to_lowercase(), &sr.query) {
+                                let mut row = Row::from_entry(c);
+                                row.rel = rel.clone();
+                                sr.hits.push(row);
+                                sr.found += 1;
+                            }
+                        }
+                    }
+                    Err(e) if d.is_disconnect(&e) => {
+                        sr.todo.push((rel, id));
+                        dev = None;
+                        last_try = Instant::now();
+                        if main {
+                            for j in &jobs {
+                                j.set_waiting(true);
+                            }
+                            send(Msg::Lost { session });
+                        }
+                        continue;
+                    }
+                    // An unreadable folder is skipped.
+                    Err(_) => {}
+                }
+            }
+            let done = sr.todo.is_empty() || sr.found >= SEARCH_MAX_HITS;
+            if done || sr.sent.elapsed() >= Duration::from_millis(250) {
+                sr.sent = Instant::now();
+                let hits = std::mem::take(&mut sr.hits);
+                send(Msg::SearchHits { session, req: sr.req, hits, folders: sr.folders, done });
+            }
+            if done {
+                search = None;
+            }
+        }
+
+        // One thumbnail per turn, only when no search or measurement is under way.
+        if search.is_none()
+            && measures.is_empty()
+            && let Some((key, entry)) = thumbs.pop_front()
+        {
+            let d = dev.as_ref().unwrap();
+            match d.thumbnail(&entry) {
+                Ok(found) => {
+                    let image = found.and_then(|t| {
+                        droidhaul::thumbs::decode(&t.bytes, droidhaul::thumbs::SIDE)
+                            .ok()
+                            .map(|img| droidhaul::thumbs::orient(img, t.orientation))
+                    });
+                    send(Msg::Thumb { session, key, image });
+                }
+                Err(e) if d.is_disconnect(&e) => {
+                    thumbs.push_front((key, entry));
+                    dev = None;
+                    last_try = Instant::now();
+                    if main {
+                        for j in &jobs {
+                            j.set_waiting(true);
+                        }
+                        send(Msg::Lost { session });
+                    }
+                    continue;
+                }
+                Err(_) => send(Msg::Thumb { session, key, image: None }),
+            }
+        }
+
         // One folder of a size measurement per turn, so listings and jobs keep moving.
         if let Some(m) = measures.front_mut() {
             let d = dev.as_ref().unwrap();
@@ -404,7 +540,7 @@ fn handle(dev: &dyn Backend, cmd: Cmd, session: u64, send: &dyn Fn(Msg)) -> bool
             let result = dev.rename(&entry, &name).map(|_| format!("Renamed to {name}")).map_err(|e| check(&e));
             send(Msg::OpDone { session, result });
         }
-        Cmd::Job(..) | Cmd::Measure { .. } | Cmd::CancelMeasures | Cmd::Prioritize(_) => unreachable!(),
+        Cmd::Job(..) | Cmd::Measure { .. } | Cmd::CancelMeasures | Cmd::Prioritize(_) | Cmd::Search { .. } | Cmd::CancelSearch | Cmd::Thumb { .. } | Cmd::CancelThumbs => unreachable!(),
     }
     lost
 }
@@ -415,7 +551,7 @@ fn refuse(cmd: Cmd, session: u64, send: &dyn Fn(Msg)) {
         Cmd::List { req, .. } => send(Msg::Listing { session, req, result: Err(gone) }),
         Cmd::Space { storage_id } => send(Msg::Space { session, storage_id, value: None }),
         Cmd::Mkdir { .. } | Cmd::Rename { .. } => send(Msg::OpDone { session, result: Err(gone) }),
-        Cmd::Job(..) | Cmd::Measure { .. } | Cmd::CancelMeasures | Cmd::Prioritize(_) => unreachable!(),
+        Cmd::Job(..) | Cmd::Measure { .. } | Cmd::CancelMeasures | Cmd::Prioritize(_) | Cmd::Search { .. } | Cmd::CancelSearch | Cmd::Thumb { .. } | Cmd::CancelThumbs => unreachable!(),
     }
 }
 

@@ -91,6 +91,12 @@ pub trait Backend {
         Ok(false)
     }
 
+    /// A small preview of a photo or video, as an encoded image. `Ok(None)` when there is
+    /// none to be had cheaply.
+    fn thumbnail(&self, _entry: &Entry) -> Result<Option<crate::thumbs::Encoded>> {
+        Ok(None)
+    }
+
     /// True when `err` means the connection is gone rather than this one item failing.
     fn is_disconnect(&self, err: &anyhow::Error) -> bool;
 

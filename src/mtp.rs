@@ -578,6 +578,29 @@ impl Backend for MtpDevice {
         self.copy_or_move(entry, dest_id, name, true)
     }
 
+    fn thumbnail(&self, entry: &Entry) -> Result<Option<crate::thumbs::Encoded>> {
+        use crate::thumbs;
+        if entry.is_dir {
+            return Ok(None);
+        }
+        if thumbs::is_image(&entry.name) {
+            // The camera's own preview sits near the start of the file, with the orientation.
+            let whole = entry.size <= thumbs::WHOLE_MAX;
+            let limit = if whole { usize::MAX } else { thumbs::HEAD_BYTES };
+            let head = self.read_resource(&entry.id, &WPD_RESOURCE_DEFAULT, limit)?;
+            if let Some(t) = thumbs::from_head(&entry.name, head, whole) {
+                return Ok(Some(t));
+            }
+        }
+        // Otherwise whatever preview the device keeps (videos, for one).
+        match self.read_resource(&entry.id, &WPD_RESOURCE_THUMBNAIL, 512 * 1024) {
+            Ok(bytes) if !bytes.is_empty() => Ok(Some(thumbs::Encoded { bytes, orientation: 1 })),
+            Ok(_) => Ok(None),
+            Err(e) if is_disconnect_error(&e) => Err(e),
+            Err(_) => Ok(None),
+        }
+    }
+
     fn copy_within(&self, entry: &Entry, dest_id: &str, name: &str) -> Result<bool> {
         self.copy_or_move(entry, dest_id, name, false)
     }
@@ -603,6 +626,34 @@ impl Backend for MtpDevice {
 }
 
 impl MtpDevice {
+    /// Up to `limit` bytes of one of an object's resources (its data, or its thumbnail).
+    fn read_resource(&self, id: &str, key: &windows::Win32::Foundation::PROPERTYKEY, limit: usize) -> Result<Vec<u8>> {
+        unsafe {
+            let mut optimal = 0u32;
+            let mut stream: Option<IStream> = None;
+            self.resources
+                .GetStream(&HSTRING::from(id), key, STGM_READ.0, &mut optimal, &mut stream)
+                .context("could not open the file on the device")?;
+            let stream = stream.ok_or_else(|| anyhow!("device returned no data stream"))?;
+            let mut out = Vec::new();
+            let mut buf = vec![0u8; CHUNK.max(optimal as usize).min(limit.max(1))];
+            while out.len() < limit {
+                let want = buf.len().min(limit - out.len()) as u32;
+                let mut read = 0u32;
+                stream.Read(buf.as_mut_ptr() as *mut _, want, Some(&mut read)).ok().context("read from device failed")?;
+                if read == 0 {
+                    return Ok(out);
+                }
+                out.extend_from_slice(&buf[..read as usize]);
+            }
+            // Stopped early: tell the device it can stop sending.
+            if let Ok(ds) = stream.cast::<IPortableDeviceDataStream>() {
+                let _ = ds.Cancel();
+            }
+            Ok(out)
+        }
+    }
+
     /// MTP's MoveObject / CopyObject through WPD. They keep the name, so a new name means
     /// the caller has to copy through the PC.
     fn copy_or_move(&self, entry: &Entry, dest_id: &str, name: &str, moving: bool) -> Result<bool> {

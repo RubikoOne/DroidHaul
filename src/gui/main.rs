@@ -188,6 +188,11 @@ struct App {
     pending_explicit: bool,
     /// Bumped when the PC pane changes folder, so folder-size threads for the old one stop.
     local_measure_gen: Arc<AtomicU64>,
+    /// Bumped when a PC search starts or stops; the thread of an older one stops.
+    local_search_gen: Arc<AtomicU64>,
+    /// Requests to the PC thumbnail thread, and the generation it serves (bumped when the
+    /// PC pane changes folder).
+    local_thumbs: (Sender<(u64, String, PathBuf)>, Arc<AtomicU64>),
     clip: Option<ClipStage>,
     /// When it was last checked that the clipboard still holds `clip`.
     clip_check: Instant,
@@ -213,7 +218,7 @@ impl App {
 
         let settings = Settings::load();
         let mut app = App {
-            tx,
+            tx: tx.clone(),
             rx,
             devices: Vec::new(),
             adb_available: false,
@@ -245,6 +250,8 @@ impl App {
             local_space: None,
             pending_explicit: false,
             local_measure_gen: Arc::new(AtomicU64::new(0)),
+            local_search_gen: Arc::new(AtomicU64::new(0)),
+            local_thumbs: local::spawn_thumbnailer(tx.clone(), cc.egui_ctx.clone()),
             clip: None,
             clip_check: Instant::now(),
             next_paused: false,
@@ -255,6 +262,8 @@ impl App {
             app.updater.spawn_check(cc.egui_ctx.clone());
         }
         app.local.show_hidden = app.settings.show_hidden;
+        app.local.grid = app.settings.local_grid;
+        app.device.grid = app.settings.device_grid;
         app.device.show_hidden = app.settings.show_hidden;
         let start = app.settings.local_dir.clone().filter(|p| p.is_dir());
         match start {
@@ -405,6 +414,8 @@ impl App {
 
     fn local_go(&mut self, crumbs: Vec<Crumb>, remember: bool) {
         self.local_measure_gen.fetch_add(1, Ordering::SeqCst);
+        self.local_search_gen.fetch_add(1, Ordering::SeqCst);
+        self.local_thumbs.1.fetch_add(1, Ordering::SeqCst);
         let req = self.local.go(crumbs, remember);
         self.load_local(req);
     }
@@ -433,6 +444,8 @@ impl App {
     fn device_go(&mut self, crumbs: Vec<Crumb>, remember: bool) {
         if let Some(c) = &self.conn {
             let _ = c.session.browse.send(Cmd::CancelMeasures);
+            let _ = c.session.browse.send(Cmd::CancelSearch);
+            let _ = c.session.browse.send(Cmd::CancelThumbs);
         }
         let req = self.device.go(crumbs, remember);
         self.load_device(req);
@@ -462,6 +475,114 @@ impl App {
             Side::Device => {
                 let req = self.device.reload();
                 self.load_device(req);
+            }
+        }
+        // Search results may have changed too: search again.
+        let pane = if side == Side::Local { &mut self.local } else { &mut self.device };
+        if pane.search.is_some()
+            && let Some((req, query)) = pane.begin_search() {
+                self.search(side, req, query);
+            }
+    }
+
+    /// Search the open folder and its subfolders; hits arrive as `Msg::SearchHits`.
+    fn search(&mut self, side: Side, req: u64, query: String) {
+        match side {
+            Side::Local => {
+                let Some(root) = self.local_dest(None) else { return };
+                let generation = self.local_search_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                let (current, tx, ctx) = (self.local_search_gen.clone(), self.tx.clone(), self.ctx.clone());
+                let show_hidden = self.local.show_hidden;
+                std::thread::spawn(move || {
+                    let send = |hits: Vec<Row>, folders: u64, done: bool| {
+                        let _ = tx.send(Msg::SearchHits { session: 0, req, hits, folders, done });
+                        ctx.request_repaint();
+                    };
+                    let (mut hits, mut found, mut folders) = (Vec::new(), 0usize, 0u64);
+                    let mut todo: Vec<(Vec<Crumb>, PathBuf)> = vec![(Vec::new(), root)];
+                    let mut sent = Instant::now();
+                    while let Some((rel, dir)) = todo.pop() {
+                        if current.load(Ordering::SeqCst) != generation {
+                            return;
+                        }
+                        folders += 1;
+                        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+                        for e in entries.flatten() {
+                            let name = e.file_name().to_string_lossy().into_owned();
+                            if name.ends_with(droidhaul::transfer::PART_SUFFIX) {
+                                continue;
+                            }
+                            // Not following links keeps junction loops out.
+                            let Ok(meta) = e.metadata() else { continue };
+                            let row = local::row_for(&e.path(), &meta);
+                            if row.hidden && !show_hidden {
+                                continue;
+                            }
+                            if meta.is_dir() && !meta.file_type().is_symlink() {
+                                let mut below = rel.clone();
+                                below.push(Crumb { key: row.key.clone(), name: name.clone() });
+                                todo.push((below, e.path()));
+                            }
+                            if pane::matches_filter(&name.to_lowercase(), &query) {
+                                let mut row = row;
+                                row.rel = rel.clone();
+                                hits.push(row);
+                                found += 1;
+                            }
+                        }
+                        if found >= pane::SEARCH_MAX_HITS {
+                            break;
+                        }
+                        if sent.elapsed() >= Duration::from_millis(250) {
+                            sent = Instant::now();
+                            send(std::mem::take(&mut hits), folders, false);
+                        }
+                    }
+                    if current.load(Ordering::SeqCst) == generation {
+                        send(hits, folders, true);
+                    }
+                });
+            }
+            Side::Device => {
+                let (Some(conn), Some(here)) = (&self.conn, self.device.crumbs.last()) else { return };
+                let cmd = Cmd::Search { req, id: here.key.clone(), query, hidden: self.device.show_hidden };
+                let _ = conn.session.browse.send(cmd);
+            }
+        }
+    }
+
+    /// Ask for thumbnails of rows that came on screen in a grid.
+    fn want_thumbs(&mut self, side: Side, rows: Vec<Row>) {
+        match side {
+            Side::Local => {
+                let (requests, current) = &self.local_thumbs;
+                let generation = current.load(Ordering::SeqCst);
+                for r in rows {
+                    if let Some(path) = r.path {
+                        let _ = requests.send((generation, r.key, path));
+                    }
+                }
+            }
+            Side::Device => {
+                let Some(conn) = &self.conn else { return };
+                for r in rows {
+                    if let Some(entry) = r.entry {
+                        let _ = conn.session.browse.send(Cmd::Thumb { key: r.key, entry });
+                    }
+                }
+            }
+        }
+    }
+
+    fn stop_search(&mut self, side: Side) {
+        match side {
+            Side::Local => {
+                self.local_search_gen.fetch_add(1, Ordering::SeqCst);
+            }
+            Side::Device => {
+                if let Some(c) = &self.conn {
+                    let _ = c.session.browse.send(Cmd::CancelSearch);
+                }
             }
         }
     }
@@ -509,6 +630,22 @@ impl App {
             Action::UnpinHere => self.unpin_here(side),
             Action::PinRow(row) => self.pin_row(side, row),
             Action::OpenPin(i) => self.open_pin(side, i),
+            Action::Search { req, query } => self.search(side, req, query),
+            Action::WantThumbs(rows) => self.want_thumbs(side, rows),
+            Action::SetGrid(on) => {
+                match side {
+                    Side::Local => {
+                        self.local.grid = on;
+                        self.settings.local_grid = on;
+                    }
+                    Side::Device => {
+                        self.device.grid = on;
+                        self.settings.device_grid = on;
+                    }
+                }
+                self.settings.save();
+            }
+            Action::StopSearch => self.stop_search(side),
             Action::RemovePin(i) => {
                 match side {
                     Side::Local if i < self.settings.local_pins.len() => {
@@ -608,6 +745,7 @@ impl App {
     fn remote_item(&self, row: &Row) -> Option<RemoteItem> {
         let entry = row.entry.clone()?;
         let mut path: Vec<String> = self.device.crumbs.iter().map(|c| c.name.clone()).collect();
+        path.extend(row.rel.iter().map(|c| c.name.clone()));
         path.push(row.name.clone());
         Some(RemoteItem { entry, path })
     }
@@ -618,6 +756,7 @@ impl App {
         let mut path: Vec<String> = self.device.crumbs.iter().map(|c| c.name.clone()).collect();
         let id = match into {
             Some(row) => {
+                path.extend(row.rel.iter().map(|c| c.name.clone()));
                 path.push(row.name.clone());
                 row.key.clone()
             }
@@ -859,6 +998,21 @@ impl App {
                 }
                 Msg::JobDone { job, .. } => self.on_job_done(job),
                 Msg::FolderSize { session: 0, key, size } => self.local.set_size(&key, size),
+                Msg::SearchHits { session: 0, req, hits, folders, done } => self.local.add_hits(req, hits, folders, done),
+                Msg::Thumb { session, key, image } if session == 0 || session == current => {
+                    let texture = image.map(|img| {
+                        let pixels = egui::ColorImage::from_rgba_unmultiplied([img.width as usize, img.height as usize], &img.rgba);
+                        ctx.load_texture(format!("thumb:{key}"), pixels, egui::TextureOptions::LINEAR)
+                    });
+                    if session == 0 {
+                        self.local.set_thumb(&key, texture);
+                    } else {
+                        self.device.set_thumb(&key, texture);
+                    }
+                }
+                Msg::SearchHits { session, req, hits, folders, done } if session == current => {
+                    self.device.add_hits(req, hits, folders, done);
+                }
                 Msg::FolderSize { session, key, size } if session == current => self.device.set_size(&key, size),
                 Msg::LocalListing { req, result, space } if req == self.local.req => {
                     self.local_space = space;
@@ -1298,6 +1452,7 @@ impl App {
             }
             Side::Device => {
                 let mut names: Vec<String> = self.device.crumbs.iter().map(|c| c.name.clone()).collect();
+                names.extend(row.rel.iter().map(|c| c.name.clone()));
                 names.push(row.name);
                 self.add_pin(PinTarget::Device(names));
             }
@@ -1467,6 +1622,21 @@ impl App {
                 self.open_pin(side_of(side), n.parse().unwrap_or(0));
             }
             "pastelocal" => self.paste_local(None),
+            // Grid of thumbnails on or off: grid=device:on
+            "grid" => {
+                let (side, on) = arg.split_once(':').unwrap_or((arg, "on"));
+                self.pane_action(side_of(side), Action::SetGrid(on != "off"));
+            }
+            // Search the open folder and its subfolders: search=device:*.jpg
+            "search" => {
+                let (side, text) = arg.split_once(':').unwrap_or(("device", arg));
+                let side = side_of(side);
+                let pane = if side == Side::Local { &mut self.local } else { &mut self.device };
+                pane.set_filter(text);
+                if let Some((req, query)) = pane.begin_search() {
+                    self.search(side, req, query);
+                }
+            }
             "mkdir" => self.make_folder(side_of(arg.split_once('@').map(|x| x.1).unwrap_or("device")), arg.split('@').next().unwrap_or("x").to_string()),
             "wait" if arg == "jobs" => {
                 if self.active_jobs() > 0 {
@@ -1892,6 +2062,7 @@ impl App {
             ("Tab", "Switch pane"),
             ("Del · F2 · F5", "Delete · Rename · Refresh"),
             ("Ctrl+F · Ctrl+L", "Filter · Type a path"),
+            ("Enter in the filter", "Search subfolders too"),
         ] {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(k).size(SMALL).color(pal.text));
@@ -2571,10 +2742,11 @@ impl App {
                 Spec::Delete { .. } => {}
             }
         }
-        if local && !self.local.loading {
+        // A search on screen would start over each time.
+        if local && !self.local.loading && self.local.search.is_none() {
             self.reload(Side::Local);
         }
-        if device && !self.device.loading {
+        if device && !self.device.loading && self.device.search.is_none() {
             self.reload(Side::Device);
         }
     }

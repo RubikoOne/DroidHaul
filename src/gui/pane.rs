@@ -14,6 +14,10 @@ use crate::theme::{self, BODY, Pal, SMALL, clipped_text, font, icon, icon_button
 use crate::worker::FolderSize;
 
 pub const ROW_H: f32 = 30.0;
+/// Grid tiles: a thumbnail, the name and the size.
+const TILE_W: f32 = 128.0;
+const TILE_H: f32 = 150.0;
+const THUMB_H: f32 = 96.0;
 const HEADER_H: f32 = 44.0;
 const COLUMNS_H: f32 = 28.0;
 const FOOTER_H: f32 = 48.0;
@@ -41,9 +45,16 @@ pub struct Row {
     pub note: String,
     pub entry: Option<Entry>,
     pub path: Option<PathBuf>,
+    /// For a search hit: the folders from the open folder down to the one holding it.
+    pub rel: Vec<Crumb>,
 }
 
 impl Row {
+    /// The folder a search hit is in, relative to the open folder ("" when it is right there).
+    pub fn location(&self) -> String {
+        self.rel.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(" › ")
+    }
+
     pub fn from_entry(e: Entry) -> Row {
         Row {
             key: e.id.clone(),
@@ -56,6 +67,7 @@ impl Row {
             note: String::new(),
             entry: Some(e),
             path: None,
+            rel: Vec::new(),
         }
     }
 }
@@ -113,7 +125,27 @@ pub enum Action {
     /// Go to, or remove, entry `n` of [`Env::pins`].
     OpenPin(usize),
     RemovePin(usize),
+    /// Look for `query` in the open folder and every folder below it.
+    Search { req: u64, query: String },
+    StopSearch,
+    /// Thumbnails wanted for these rows (now on screen in the grid).
+    WantThumbs(Vec<Row>),
+    /// Switch between the list and the grid of thumbnails.
+    SetGrid(bool),
 }
+
+/// A search of the open folder and its subfolders; its hits stand in for the folder's rows.
+pub struct Search {
+    pub req: u64,
+    pub query: String,
+    pub done: bool,
+    pub folders: u64,
+    /// The folder's own rows, shown again when the search ends.
+    saved: Vec<Row>,
+}
+
+/// Searches stop collecting after this many hits.
+pub const SEARCH_MAX_HITS: usize = 5000;
 
 /// A pinned or suggested folder, as listed in the pin menu.
 pub struct PinView {
@@ -184,6 +216,14 @@ pub struct Pane {
     pub rect: Rect,
     /// Folder sizes asked for in the open folder, by row key.
     sizes: HashMap<String, FolderSize>,
+    pub search: Option<Search>,
+    search_req: u64,
+    /// Showing a grid of thumbnails rather than the list.
+    pub grid: bool,
+    /// Tiles per grid line, from the last frame (for the arrow keys).
+    grid_cols: usize,
+    /// Thumbnails by row key: `None` while being made, or when a file has none.
+    thumbs: HashMap<String, Option<egui::TextureHandle>>,
 }
 
 impl Pane {
@@ -215,6 +255,11 @@ impl Pane {
             zones: Vec::new(),
             rect: Rect::NOTHING,
             sizes: HashMap::new(),
+            search: None,
+            search_req: 0,
+            grid: false,
+            grid_cols: 1,
+            thumbs: HashMap::new(),
         }
     }
 
@@ -238,6 +283,8 @@ impl Pane {
         self.filter_open = false;
         self.scroll_offset = 0.0;
         self.sizes.clear();
+        self.search = None;
+        self.thumbs.clear();
         self.reload()
     }
 
@@ -268,6 +315,13 @@ impl Pane {
     }
 
     pub fn set_rows(&mut self, rows: Vec<Row>) {
+        // While searching, the folder's listing waits for the search to end.
+        if let Some(search) = &mut self.search {
+            search.saved = rows;
+            self.loading = false;
+            self.error = None;
+            return;
+        }
         let cursor_key = self.cursor.and_then(|i| self.view.get(i)).map(|&i| self.rows[i].key.clone());
         self.rows = rows;
         let keys: HashSet<&str> = self.rows.iter().map(|r| r.key.as_str()).collect();
@@ -291,6 +345,62 @@ impl Pane {
 
     pub fn rows(&self) -> &[Row] {
         &self.rows
+    }
+
+    /// Start a search of the open folder and its subfolders for the filter text. Returns
+    /// the request the hits must answer to and the text to look for.
+    pub fn begin_search(&mut self) -> Option<(u64, String)> {
+        let query = self.filter.trim().to_lowercase();
+        if query.is_empty() || self.crumbs.is_empty() {
+            return None;
+        }
+        self.search_req += 1;
+        let saved = match self.search.take() {
+            Some(old) => old.saved,
+            None => std::mem::take(&mut self.rows),
+        };
+        self.rows.clear();
+        self.selected.clear();
+        self.cursor = None;
+        self.anchor = None;
+        self.scroll_offset = 0.0;
+        self.search = Some(Search { req: self.search_req, query: query.clone(), done: false, folders: 0, saved });
+        self.rebuild_view();
+        Some((self.search_req, query))
+    }
+
+    /// Hits for search `req` (ignored when that search is over).
+    pub fn add_hits(&mut self, req: u64, hits: Vec<Row>, folders: u64, done: bool) {
+        let Some(search) = self.search.as_mut().filter(|s| s.req == req) else { return };
+        search.folders = folders;
+        search.done = done;
+        let room = SEARCH_MAX_HITS.saturating_sub(self.rows.len());
+        self.rows.extend(hits.into_iter().take(room));
+        self.rebuild_view();
+    }
+
+    /// Set the filter text, as if typed (scripted tests).
+    pub fn set_filter(&mut self, text: &str) {
+        self.filter = text.to_string();
+        self.filter_open = true;
+        self.rebuild_view();
+    }
+
+    /// Back to the open folder's own rows.
+    pub fn end_search(&mut self) {
+        if let Some(search) = self.search.take() {
+            self.rows = search.saved;
+            self.selected.clear();
+            self.cursor = None;
+            self.rebuild_view();
+        }
+    }
+
+    /// A thumbnail arrived (ignored unless it was asked for in this folder).
+    pub fn set_thumb(&mut self, key: &str, texture: Option<egui::TextureHandle>) {
+        if let Some(slot) = self.thumbs.get_mut(key) {
+            *slot = texture;
+        }
     }
 
     /// Start showing a folder size as being worked out.
@@ -453,7 +563,7 @@ impl Pane {
         ui.add_space(4.0);
 
         // Right-hand tools first, so the path gets whatever width is left.
-        let tools_w = if self.filter_open { 250.0 } else { 94.0 };
+        let tools_w = if self.filter_open { 280.0 } else { 124.0 };
         let path_w = (ui.available_width() - tools_w).max(60.0);
         let (path_rect, path_resp) = ui.allocate_exact_size(vec2(path_w, 28.0), Sense::click());
         if let Some(text) = &mut self.path_edit {
@@ -493,20 +603,41 @@ impl Pane {
                 edit.request_focus();
                 self.focus_filter = false;
             }
+            let edit = edit.on_hover_text("Filters this folder. Press Enter to search the folders inside it too.");
             if edit.changed() {
+                if self.search.is_some() {
+                    self.end_search();
+                    actions.push(Action::StopSearch);
+                }
                 self.rebuild_view();
             }
+            if edit.lost_focus() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
+                && let Some((req, query)) = self.begin_search() {
+                    actions.push(Action::Search { req, query });
+                }
             if edit.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
                 self.filter.clear();
                 self.filter_open = false;
+                if self.search.is_some() {
+                    self.end_search();
+                    actions.push(Action::StopSearch);
+                }
                 self.rebuild_view();
             }
+        }
+        let (view_glyph, view_tip) = if self.grid { (icon::LIST, "Show as a list") } else { (icon::SQUARES_FOUR, "Show thumbnails") };
+        if icon_button(ui, view_glyph, view_tip, true).clicked() {
+            actions.push(Action::SetGrid(!self.grid));
         }
         let pin = icon_button(ui, icon::PUSH_PIN, "Pinned folders", true);
         egui::Popup::menu(&pin).show(|ui| Self::pin_menu(ui, !self.crumbs.is_empty(), env, actions));
         let filter_icon = if self.filter_open { icon::X } else { icon::MAGNIFYING_GLASS };
         if icon_button(ui, filter_icon, if self.filter_open { "Clear filter" } else { "Filter (Ctrl+F)" }, true).clicked() {
             if self.filter_open {
+                if self.search.is_some() {
+                    self.end_search();
+                    actions.push(Action::StopSearch);
+                }
                 self.filter.clear();
                 self.filter_open = false;
                 self.rebuild_view();
@@ -704,6 +835,34 @@ impl Pane {
 
     fn list_ui(&mut self, ui: &mut Ui, rect: Rect, env: &Env, hover: Option<&Option<String>>, actions: &mut Vec<Action>) {
         let pal = Pal::of(ui.ctx());
+        let rect = match &self.search {
+            Some(search) => {
+                let band = Rect::from_min_size(rect.min, vec2(rect.width(), 32.0));
+                ui.painter().rect_filled(band.shrink2(vec2(6.0, 3.0)), 6.0, pal.chip);
+                let n = self.rows.len();
+                let found = if n >= SEARCH_MAX_HITS { format!("the first {n} matches") } else if n == 1 { "1 match".into() } else { format!("{n} matches") };
+                let text = if search.done {
+                    format!("{}  {found} for '{}' here and in subfolders", icon::MAGNIFYING_GLASS, search.query)
+                } else {
+                    format!("{}  Searching subfolders… {} folders, {found}", icon::MAGNIFYING_GLASS, search.folders)
+                };
+                let text_rect = Rect::from_min_max(pos2(band.min.x + 16.0, band.min.y), pos2(band.max.x - 120.0, band.max.y));
+                clipped_text(ui, text_rect, &text, font(SMALL), pal.text2, Align2::LEFT_CENTER);
+                let b = Rect::from_min_max(pos2(band.max.x - 116.0, band.min.y + 5.0), pos2(band.max.x - 12.0, band.max.y - 5.0));
+                let mut bui = ui.new_child(egui::UiBuilder::new().max_rect(b).layout(egui::Layout::right_to_left(egui::Align::Center)));
+                let label = if search.done { "Back to folder" } else { "Stop" };
+                if bui.small_button(label).clicked() {
+                    if search.done {
+                        self.end_search();
+                    } else if let Some(s) = &mut self.search {
+                        s.done = true;
+                    }
+                    actions.push(Action::StopSearch);
+                }
+                Rect::from_min_max(pos2(rect.min.x, band.max.y), rect.max)
+            }
+            None => rect,
+        };
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
         child.set_clip_rect(rect.intersect(ui.clip_rect()));
         let ui = &mut child;
@@ -716,6 +875,9 @@ impl Pane {
                 (None, if waiting { "Waiting for the device…" } else { "Loading…" }.to_string(), String::new())
             } else if let Some(err) = &self.error {
                 (Some(icon::WARNING), "Can't open this folder".to_string(), err.clone())
+            } else if let Some(search) = &self.search {
+                let title = if search.done { "Nothing found in this folder or its subfolders" } else { "Searching…" };
+                (Some(icon::MAGNIFYING_GLASS), title.to_string(), String::new())
             } else if !self.rows.is_empty() {
                 (Some(icon::MAGNIFYING_GLASS), "Nothing matches the filter".to_string(), String::new())
             } else {
@@ -755,15 +917,21 @@ impl Pane {
         let mut menu_resp: Option<egui::Response> = None;
 
         let total = self.view.len();
+        // The grid lays tiles out in lines; the list has one row per line.
+        let grid = self.grid;
+        let per_line = if grid { ((rect.width() - 8.0) / TILE_W).floor().max(1.0) as usize } else { 1 };
+        let line_h = if grid { TILE_H } else { ROW_H };
+        let lines = total.div_ceil(per_line);
+        self.grid_cols = per_line;
         let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]).id_salt(("list", self.side as u8));
         if self.scroll_to_cursor {
             if let Some(c) = self.cursor {
-                let top = c as f32 * ROW_H;
+                let top = (c / per_line) as f32 * line_h;
                 let mut off = self.scroll_offset;
                 if top < off {
                     off = top;
-                } else if top + ROW_H > off + self.view_height {
-                    off = top + ROW_H - self.view_height;
+                } else if top + line_h > off + self.view_height {
+                    off = top + line_h - self.view_height;
                 }
                 scroll = scroll.vertical_scroll_offset(off.max(0.0));
             }
@@ -774,11 +942,110 @@ impl Pane {
         let view = &self.view;
         let cursor = self.cursor;
         let sizes = &self.sizes;
+        let thumbs = &self.thumbs;
+        let side = self.side;
         let mut zones = Vec::new();
+        let mut want_thumbs: Vec<usize> = Vec::new();
         // show_rows places rows using the item spacing of the Ui it is given, so zero it here too.
         ui.spacing_mut().item_spacing.y = 0.0;
-        let output = scroll.show_rows(ui, ROW_H, total, |ui, range| {
-            for vi in range {
+        let output = scroll.show_rows(ui, line_h, lines, |ui, range| {
+            // What a row or tile does when clicked, dragged or right-clicked.
+            let mut react = |vi: usize, r: Rect, resp: &egui::Response, over_cb: bool, row: &Row| {
+                if row.is_dir {
+                    zones.push((r, Some(row.key.clone())));
+                }
+                if resp.double_clicked() {
+                    double = Some(vi);
+                } else if resp.clicked() {
+                    clicked = Some((vi, over_cb));
+                }
+                if resp.drag_started() {
+                    drag_from = Some(vi);
+                }
+                if resp.secondary_clicked() {
+                    menu_for = Some(vi);
+                }
+                if resp.context_menu_opened() || resp.secondary_clicked() {
+                    menu_resp = Some(resp.clone());
+                }
+            };
+            let size_text = |row: &Row| -> Option<String> {
+                if row.is_dir {
+                    sizes.get(&row.key).map(|s| match (s.done, s.partial) {
+                        (false, _) => format!("{}…", droidhaul::human_size(s.bytes)),
+                        (true, true) => format!("≥ {}", droidhaul::human_size(s.bytes)),
+                        (true, false) => droidhaul::human_size(s.bytes),
+                    })
+                } else {
+                    Some(droidhaul::human_size(row.size))
+                }
+            };
+            for line in range {
+                if grid {
+                    let (line_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), TILE_H), Sense::hover());
+                    for col in 0..per_line {
+                        let vi = line * per_line + col;
+                        if vi >= total {
+                            break;
+                        }
+                        let row = &rows[view[vi]];
+                        let r = Rect::from_min_size(pos2(line_rect.min.x + 4.0 + col as f32 * TILE_W, line_rect.min.y), vec2(TILE_W, TILE_H));
+                        let resp = ui.interact(r, ui.id().with(("tile", vi)), Sense::click_and_drag());
+                        let card = r.shrink(4.0);
+                        let is_sel = selected.contains(&row.key);
+                        let drop_here = row.is_dir && hover == Some(&Some(row.key.clone()));
+                        let bg = if drop_here || is_sel {
+                            pal.accent_bg
+                        } else if resp.hovered() {
+                            pal.hover
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        if bg != Color32::TRANSPARENT {
+                            ui.painter().rect_filled(card, 8.0, bg);
+                        }
+                        if drop_here {
+                            ui.painter().rect_stroke(card, 8.0, Stroke::new(1.5, pal.accent), StrokeKind::Inside);
+                        } else if env.active && cursor == Some(vi) && !is_sel {
+                            ui.painter().rect_stroke(card, 8.0, Stroke::new(1.0, pal.border_strong), StrokeKind::Inside);
+                        }
+                        let frame = Rect::from_min_size(card.min + vec2(6.0, 6.0), vec2(card.width() - 12.0, THUMB_H));
+                        match thumbs.get(&row.key) {
+                            Some(Some(tex)) => {
+                                // Fit the picture in its frame, keeping its shape.
+                                let size = tex.size_vec2();
+                                let scale = (frame.width() / size.x).min(frame.height() / size.y);
+                                let shown = Rect::from_center_size(frame.center(), size * scale);
+                                ui.painter().image(tex.id(), shown, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                            }
+                            found => {
+                                if found.is_none() && !row.is_dir && wants_thumbnail(side, row) {
+                                    want_thumbs.push(vi);
+                                }
+                                let color = if row.is_dir && row.icon == icon::FOLDER { pal.folder } else { pal.text2 };
+                                ui.painter().text(frame.center(), Align2::CENTER_CENTER, row.icon, font(40.0), color);
+                            }
+                        }
+                        let cb_center = pos2(card.min.x + 16.0, card.min.y + 16.0);
+                        let cb_hit = Rect::from_center_size(cb_center, vec2(28.0, 28.0));
+                        let over_cb = resp.hover_pos().is_some_and(|p| cb_hit.contains(p));
+                        if is_sel || resp.hovered() || !selected.is_empty() {
+                            paint_checkbox(ui, cb_center, is_sel as u8, over_cb);
+                        }
+                        let text_color = if is_sel { pal.accent_text } else if row.hidden { pal.muted } else { pal.text };
+                        let name_rect = Rect::from_min_size(pos2(card.min.x + 4.0, frame.max.y + 4.0), vec2(card.width() - 8.0, 18.0));
+                        clipped_text(ui, name_rect, &row.name, font(SMALL), text_color, Align2::CENTER_CENTER);
+                        let detail = if !row.rel.is_empty() { Some(format!("in {}", row.location())) } else if !row.note.is_empty() { Some(row.note.clone()) } else { size_text(row) };
+                        if let Some(detail) = detail {
+                            let detail_rect = Rect::from_min_size(pos2(card.min.x + 4.0, name_rect.max.y), vec2(card.width() - 8.0, 16.0));
+                            clipped_text(ui, detail_rect, &detail, font(11.0), pal.muted, Align2::CENTER_CENTER);
+                        }
+                        let resp = resp.on_hover_text(&row.name);
+                        react(vi, card, &resp, over_cb, row);
+                    }
+                    continue;
+                }
+                let vi = line;
                 let row = &rows[view[vi]];
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click_and_drag());
                 let is_sel = selected.contains(&row.key);
@@ -810,20 +1077,19 @@ impl Pane {
                 let text_color = if is_sel { pal.accent_text } else if row.hidden { pal.muted } else { pal.text };
                 let name_rect = Rect::from_min_max(pos2(r.min.x + NAME_X, r.min.y), pos2(cols.name.max.x - 8.0, r.max.y));
                 clipped_text(ui, name_rect, &row.name, font(BODY), text_color, Align2::LEFT_CENTER);
+                if !row.rel.is_empty() {
+                    // Where a search hit is, after its name.
+                    let w = ui.painter().layout_no_wrap(row.name.clone(), font(BODY), text_color).size().x;
+                    let at = Rect::from_min_max(pos2(name_rect.min.x + w + 10.0, name_rect.min.y), name_rect.max);
+                    if at.width() > 30.0 {
+                        clipped_text(ui, at, &format!("in {}", row.location()), font(SMALL), pal.muted, Align2::LEFT_CENTER);
+                    }
+                }
                 if !row.note.is_empty() {
                     let note_rect = Rect::from_min_max(pos2(cols.size.min.x - 120.0, r.min.y), pos2(cols.date.map(|d| d.max.x).unwrap_or(cols.size.max.x), r.max.y));
                     clipped_text(ui, note_rect, &row.note, font(SMALL), pal.muted, Align2::RIGHT_CENTER);
                 } else {
-                    let size_text = if row.is_dir {
-                        sizes.get(&row.key).map(|s| match (s.done, s.partial) {
-                            (false, _) => format!("{}…", droidhaul::human_size(s.bytes)),
-                            (true, true) => format!("≥ {}", droidhaul::human_size(s.bytes)),
-                            (true, false) => droidhaul::human_size(s.bytes),
-                        })
-                    } else {
-                        Some(droidhaul::human_size(row.size))
-                    };
-                    if let Some(text) = size_text {
+                    if let Some(text) = size_text(row) {
                         let size_rect = Rect::from_min_max(pos2(cols.size.min.x, r.min.y), pos2(cols.size.max.x, r.max.y));
                         clipped_text(ui, size_rect, &text, font(SMALL), pal.muted, Align2::RIGHT_CENTER);
                     }
@@ -833,29 +1099,13 @@ impl Pane {
                         clipped_text(ui, date_rect, &text, font(SMALL), pal.muted, Align2::LEFT_CENTER);
                     }
                 }
-                if row.is_dir {
-                    zones.push((r, Some(row.key.clone())));
-                }
-                if resp.double_clicked() {
-                    double = Some(vi);
-                } else if resp.clicked() {
-                    clicked = Some((vi, over_cb));
-                }
-                if resp.drag_started() {
-                    drag_from = Some(vi);
-                }
-                if resp.secondary_clicked() {
-                    menu_for = Some(vi);
-                }
-                if resp.context_menu_opened() || resp.secondary_clicked() {
-                    menu_resp = Some(resp.clone());
-                }
+                react(vi, r, &resp, over_cb, row);
             }
         });
         // Space below the last row: clicks clear the selection, right-click offers folder actions.
         // show_rows only gives its closure room for the visible rows, so this lives outside it.
         let view_rect = output.inner_rect;
-        let rows_bottom = view_rect.min.y - output.state.offset.y + total as f32 * ROW_H;
+        let rows_bottom = view_rect.min.y - output.state.offset.y + lines as f32 * line_h;
         let rest = Rect::from_min_max(pos2(view_rect.min.x, rows_bottom.max(view_rect.min.y)), view_rect.max);
         if rest.height() > 2.0 {
             let bg = ui.interact(rest, ui.id().with("list-bg"), Sense::click());
@@ -867,6 +1117,13 @@ impl Pane {
         self.zones = zones;
         self.scroll_offset = output.state.offset.y;
         self.view_height = output.inner_rect.height();
+        if !want_thumbs.is_empty() {
+            let wanted: Vec<Row> = want_thumbs.into_iter().map(|vi| self.rows[self.view[vi]].clone()).collect();
+            for r in &wanted {
+                self.thumbs.insert(r.key.clone(), None);
+            }
+            actions.push(Action::WantThumbs(wanted));
+        }
 
         if hover == Some(&None) {
             ui.painter().rect_stroke(rect.shrink(3.0), 8.0, Stroke::new(1.5, pal.accent.gamma_multiply(0.5)), StrokeKind::Inside);
@@ -877,6 +1134,7 @@ impl Pane {
             let row = self.rows[self.view[vi]].clone();
             if row.is_dir {
                 let mut crumbs = self.crumbs.clone();
+                crumbs.extend(row.rel.iter().cloned());
                 crumbs.push(Crumb { key: row.key.clone(), name: row.name.clone() });
                 actions.push(Action::Navigate(crumbs));
             } else {
@@ -921,6 +1179,7 @@ impl Pane {
                 let row = rows[0].clone();
                 if row.is_dir {
                     let mut crumbs = self.crumbs.clone();
+                    crumbs.extend(row.rel.iter().cloned());
                     crumbs.push(Crumb { key: row.key.clone(), name: row.name.clone() });
                     actions.push(Action::Navigate(crumbs));
                 } else {
@@ -1139,12 +1398,17 @@ impl Pane {
             }
         }
         let n = self.view.len();
-        let page = ((self.view_height / ROW_H) as usize).max(1);
+        // In the grid, up and down move a whole line of tiles; left and right one tile.
+        let step = if self.grid { self.grid_cols.max(1) } else { 1 };
+        let line_h = if self.grid { TILE_H } else { ROW_H };
+        let page = ((self.view_height / line_h) as usize).max(1) * step;
         for key in keys {
             let mut moved = None;
             match key {
-                Key::ArrowDown if n > 0 => moved = Some(self.cursor.map(|c| (c + 1).min(n - 1)).unwrap_or(0)),
-                Key::ArrowUp if n > 0 => moved = Some(self.cursor.map(|c| c.saturating_sub(1)).unwrap_or(0)),
+                Key::ArrowDown if n > 0 => moved = Some(self.cursor.map(|c| (c + step).min(n - 1)).unwrap_or(0)),
+                Key::ArrowUp if n > 0 && !m.alt => moved = Some(self.cursor.map(|c| c.saturating_sub(step)).unwrap_or(0)),
+                Key::ArrowRight if n > 0 && self.grid && !m.alt => moved = Some(self.cursor.map(|c| (c + 1).min(n - 1)).unwrap_or(0)),
+                Key::ArrowLeft if n > 0 && self.grid && !m.alt => moved = Some(self.cursor.map(|c| c.saturating_sub(1)).unwrap_or(0)),
                 Key::Home if n > 0 => moved = Some(0),
                 Key::End if n > 0 => moved = Some(n - 1),
                 Key::PageDown if n > 0 => moved = Some(self.cursor.map(|c| (c + page).min(n - 1)).unwrap_or(0)),
@@ -1169,6 +1433,7 @@ impl Pane {
                         let row = self.rows[self.view[c]].clone();
                         if row.is_dir {
                             let mut crumbs = self.crumbs.clone();
+                            crumbs.extend(row.rel.iter().cloned());
                             crumbs.push(Crumb { key: row.key.clone(), name: row.name.clone() });
                             actions.push(Action::Navigate(crumbs));
                         } else {
@@ -1281,8 +1546,13 @@ fn placeholder_ui(ui: &mut Ui, rect: Rect, ph: &Placeholder) {
     }
 }
 
+/// Files worth a thumbnail: photos and videos (on the PC the Shell makes them for both).
+fn wants_thumbnail(_side: Side, row: &Row) -> bool {
+    droidhaul::thumbs::is_image(&row.name) || droidhaul::thumbs::is_video(&row.name)
+}
+
 /// Case-insensitive substring match, or a glob when the filter contains `*` or `?`.
-fn matches_filter(name: &str, filter: &str) -> bool {
+pub fn matches_filter(name: &str, filter: &str) -> bool {
     if !filter.contains(['*', '?']) {
         return name.contains(filter);
     }
