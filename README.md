@@ -44,7 +44,17 @@ comes loose.
 - **Sizes and space.** Right-click folders and choose **Calculate size** to add them up.
   The PC pane shows the free space on its drive, and a copy stops before it starts when
   the PC drive or the device doesn't have room for it.
-- **Transfer strip** with progress, speed, ETA, pause, cancel and retry.
+- **Move as well as copy.** Choose **Move to PC** / **Move to <device>** from the
+  right-click menu, or hold Shift while dragging across. Each original is deleted only
+  once its copy has been checked at the destination; anything that didn't copy stays.
+- **Cut, copy and paste on the device.** Ctrl+X or Ctrl+C device files, then paste them
+  into another device folder: the device copies or moves them itself where it can (MTP
+  MoveObject/CopyObject, or `cp`/`mv` over ADB), and the result is checked. Devices
+  that can't do that get the files relayed through the PC. Cut device files pasted in
+  Explorer are moved too.
+- **Transfer strip** with progress, speed, ETA, pause, cancel and retry. Transfers queue
+  up and run one after another; **Run now** puts one ahead of the rest, and there's
+  pause all and cancel all.
 - **Shows the USB link** (USB 2.0, USB 3 at 5 Gb/s...) next to the device, and
   explains what limits the speed, such as a USB 2.0 cable on a phone and PC that
   both support USB 3.
@@ -86,7 +96,8 @@ icon).
 | Keys | Action |
 | --- | --- |
 | Ctrl+Enter | Copy the selection to the other pane |
-| Ctrl+C / Ctrl+V | Copy to / paste from the clipboard |
+| Ctrl+X / Ctrl+C / Ctrl+V | Cut / copy / paste, on the device or with Explorer |
+| Shift+drag | Move instead of copy |
 | Space / Ctrl+A | Check one / all |
 | Ctrl+F / Ctrl+L | Filter / type a path |
 | Del | Delete (to the Recycle Bin on the PC side) |

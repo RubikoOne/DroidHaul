@@ -88,17 +88,21 @@ pub enum Action {
     Refresh,
     Open(Row),
     Copy(Vec<Row>),
+    /// Copy to the other side, then remove the originals.
+    Move(Vec<Row>),
     Delete(Vec<Row>),
     Rename(Row),
     NewFolder,
     Reveal(Row),
-    DropHere { rows: Vec<Row>, into: Option<Row> },
+    /// Rows dragged in from the other pane; `moving` when Shift was held.
+    DropHere { rows: Vec<Row>, into: Option<Row>, moving: bool },
     /// Paste files from the clipboard into a folder row, or the open folder.
     Paste(Option<Row>),
     Focus,
     TypedPath(String),
-    /// Put rows on the Windows clipboard (Ctrl+C).
+    /// Put rows on the Windows clipboard (Ctrl+C), or cut them (Ctrl+X).
     ClipCopy(Vec<Row>),
+    ClipCut(Vec<Row>),
     /// Add up the size of the folders among these rows.
     MeasureSize(Vec<Row>),
     /// Pin the open folder, or unpin it.
@@ -131,6 +135,7 @@ pub struct Env<'a> {
     pub title_icon: &'static str,
     pub root_name: &'a str,
     pub copy_label: String,
+    pub move_label: String,
     pub copy_to_right: bool,
     pub other_can_receive: bool,
     pub can_receive: bool,
@@ -395,7 +400,8 @@ impl Pane {
         if let (Some(rows), Some(target)) = (incoming, hover_target)
             && ui.input(|i| i.pointer.any_released()) {
                 let into = target.and_then(|k| self.rows.iter().find(|r| r.key == k).cloned());
-                actions.push(Action::DropHere { rows, into });
+                let moving = ui.input(|i| i.modifiers.shift);
+                actions.push(Action::DropHere { rows, into, moving });
                 egui::DragAndDrop::clear_payload(ui.ctx());
             }
         // Clicking anywhere in the pane makes it the active one.
@@ -928,6 +934,15 @@ impl Pane {
             actions.push(Action::Copy(rows.clone()));
             ui.close();
         }
+        if ui.add_enabled(env.other_can_receive, egui::Button::new(format!("{}  {}", icon::ARROWS_LEFT_RIGHT, env.move_label))).clicked() {
+            actions.push(Action::Move(rows.clone()));
+            ui.close();
+        }
+        ui.separator();
+        if ui.add_enabled(env.can_modify, egui::Button::new(format!("{}  Cut", icon::SCISSORS)).shortcut_text("Ctrl+X")).clicked() {
+            actions.push(Action::ClipCut(rows.clone()));
+            ui.close();
+        }
         if ui.add(egui::Button::new(format!("{}  Copy", icon::COPY)).shortcut_text("Ctrl+C")).clicked() {
             actions.push(Action::ClipCopy(rows.clone()));
             ui.close();
@@ -1082,7 +1097,7 @@ impl Pane {
         if env.placeholder.is_some() || self.path_edit.is_some() {
             return;
         }
-        let (m, keys, copy) = ctx.input(|i| {
+        let (m, keys, copy, cut) = ctx.input(|i| {
             let keys: Vec<Key> = [
                 Key::ArrowDown,
                 Key::ArrowUp,
@@ -1102,6 +1117,7 @@ impl Pane {
                 Key::N,
                 Key::L,
                 Key::C,
+                Key::X,
                 Key::ArrowLeft,
                 Key::ArrowRight,
             ]
@@ -1110,12 +1126,16 @@ impl Pane {
             .collect();
             // The window turns Ctrl+C into a copy event rather than a key press.
             let copy = i.events.iter().any(|e| matches!(e, egui::Event::Copy));
-            (i.modifiers, keys, copy)
+            let cut = i.events.iter().any(|e| matches!(e, egui::Event::Cut));
+            (i.modifiers, keys, copy, cut)
         });
-        if copy {
-            let rows = self.selected_rows();
-            if !rows.is_empty() {
-                actions.push(Action::ClipCopy(rows));
+        let rows = self.selected_rows();
+        if !rows.is_empty() {
+            if copy {
+                actions.push(Action::ClipCopy(rows.clone()));
+            }
+            if cut && env.can_modify {
+                actions.push(Action::ClipCut(rows));
             }
         }
         let n = self.view.len();
@@ -1185,6 +1205,12 @@ impl Pane {
                     let rows = self.selected_rows();
                     if !rows.is_empty() {
                         actions.push(Action::ClipCopy(rows));
+                    }
+                }
+                Key::X if m.command && !cut && env.can_modify => {
+                    let rows = self.selected_rows();
+                    if !rows.is_empty() {
+                        actions.push(Action::ClipCut(rows));
                     }
                 }
                 _ => {}

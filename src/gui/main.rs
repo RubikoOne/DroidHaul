@@ -106,6 +106,8 @@ struct ClipStage {
     items: Vec<RemoteItem>,
     temp: PathBuf,
     job: u64,
+    /// Cut rather than copied: pasting moves the files.
+    cut: bool,
 }
 
 /// Where a pinned or suggested folder leads.
@@ -490,16 +492,18 @@ impl App {
             }
             Action::Refresh => self.reload(side),
             Action::Open(row) => self.open(side, row),
-            Action::Copy(rows) => self.copy(side, rows, None),
-            Action::DropHere { rows, into } => {
+            Action::Copy(rows) => self.copy(side, rows, None, false),
+            Action::Move(rows) => self.copy(side, rows, None, true),
+            Action::DropHere { rows, into, moving } => {
                 let from = if side == Side::Device { Side::Local } else { Side::Device };
-                self.copy(from, rows, into);
+                self.copy(from, rows, into, moving);
             }
             Action::Paste(into) => match side {
                 Side::Device => self.paste(into),
                 Side::Local => self.paste_local(into),
             },
-            Action::ClipCopy(rows) => self.clip_copy(side, rows),
+            Action::ClipCopy(rows) => self.clip_copy(side, rows, false),
+            Action::ClipCut(rows) => self.clip_copy(side, rows, true),
             Action::MeasureSize(rows) => self.measure(side, rows),
             Action::PinHere => self.pin_here(side),
             Action::UnpinHere => self.unpin_here(side),
@@ -593,7 +597,12 @@ impl App {
     // Transfers
 
     fn options(&self) -> Options {
-        Options { conflict: self.settings.conflict, verify: self.settings.verify, retries: 3 }
+        Options { conflict: self.settings.conflict, verify: self.settings.verify, retries: 3, remove_source: false }
+    }
+
+    /// Options for a copy, or for a move when `moving`.
+    fn options_for(&self, moving: bool) -> Options {
+        Options { remove_source: moving, ..self.options() }
     }
 
     fn remote_item(&self, row: &Row) -> Option<RemoteItem> {
@@ -624,8 +633,9 @@ impl App {
         }
     }
 
-    /// Copy rows from `from` to the other side (into a folder row there, or its open folder).
-    fn copy(&mut self, from: Side, rows: Vec<Row>, into: Option<Row>) {
+    /// Copy (or move) rows from `from` to the other side, into a folder row there or its
+    /// open folder.
+    fn copy(&mut self, from: Side, rows: Vec<Row>, into: Option<Row>, moving: bool) {
         if rows.is_empty() {
             return;
         }
@@ -639,16 +649,19 @@ impl App {
                     self.toast("Open a storage or folder on the device first", true);
                     return;
                 };
+                // Drives and the start page's folders can be copied, not moved.
+                let moving = moving && !self.local.crumbs.is_empty();
                 let sources: Vec<PathBuf> = rows.iter().filter_map(|r| r.path.clone()).collect();
-                self.start_job(Spec::Upload { sources, dest }, self.options(), None, None);
+                self.start_job(Spec::Upload { sources, dest }, self.options_for(moving), None, None);
             }
             Side::Device => {
                 let Some(dest) = self.local_dest(into.as_ref()) else {
                     self.toast("Open a folder on this PC first", true);
                     return;
                 };
+                let moving = moving && !self.device.crumbs.is_empty();
                 let sources: Vec<RemoteItem> = rows.iter().filter_map(|r| self.remote_item(r)).collect();
-                self.start_job(Spec::Download { sources, dest }, self.options(), None, None);
+                self.start_job(Spec::Download { sources, dest }, self.options_for(moving), None, None);
             }
         }
     }
@@ -683,8 +696,52 @@ impl App {
             self.toast("The connection to the device was closed", true);
             return None;
         }
-        self.jobs.push(view);
+        // Keep the list in the order the device thread runs them.
+        let at = if urgent { self.first_active_index() } else { self.jobs.len() };
+        self.jobs.insert(at, view);
         Some(id)
+    }
+
+    /// Where the running and queued transfers start in `jobs`.
+    fn first_active_index(&self) -> usize {
+        self.jobs.iter().position(|j| !j.done && !j.standby).unwrap_or(self.jobs.len())
+    }
+
+    /// The transfer the device thread is working on: the first one not paused.
+    fn running_job(&self) -> Option<u64> {
+        self.jobs.iter().find(|j| !j.done && !j.standby && !j.control.paused()).map(|j| j.id)
+    }
+
+    /// Run a queued transfer now: it goes ahead of the rest and starts between the files of
+    /// the one running, which carries on afterwards.
+    fn run_now(&mut self, id: u64) {
+        let Some(conn) = &self.conn else { return };
+        let _ = conn.session.jobs.send(Cmd::Prioritize(id));
+        if let Some(pos) = self.jobs.iter().position(|j| j.id == id) {
+            let view = self.jobs.remove(pos);
+            view.control.resume();
+            let at = self.first_active_index();
+            self.jobs.insert(at, view);
+        }
+    }
+
+    /// Pause every transfer, or resume them all when they are all paused already.
+    fn pause_all(&mut self) {
+        let active: Vec<&JobView> = self.jobs.iter().filter(|j| !j.done && !j.standby).collect();
+        let resume = active.iter().all(|j| j.control.paused());
+        for j in active {
+            if resume {
+                j.control.resume();
+            } else {
+                j.control.pause();
+            }
+        }
+    }
+
+    fn cancel_all(&mut self) {
+        for j in self.jobs.iter().filter(|j| !j.done && !j.standby) {
+            j.control.cancel();
+        }
     }
 
     fn retry(&mut self, id: u64) {
@@ -700,8 +757,10 @@ impl App {
         j.done = true;
         let snap = j.snap.lock().unwrap().clone();
         let (open_after, cleanup) = (j.open_after.take(), j.cleanup.take());
-        let upload = matches!(j.spec, Spec::Upload { .. } | Spec::Delete { .. });
+        let upload = matches!(j.spec, Spec::Upload { .. } | Spec::Delete { .. } | Spec::Within { .. });
         let staging = j.staging;
+        // A move changed the side it came from as well.
+        let both = j.opts.remove_source;
         if let Some(dir) = cleanup {
             let _ = std::fs::remove_dir_all(dir);
         }
@@ -713,9 +772,10 @@ impl App {
             self.toast(snap.summary.clone(), true);
             self.strip_open = true;
         }
-        if upload {
+        if upload || both {
             self.reload(Side::Device);
-        } else if !staging {
+        }
+        if (!upload && !staging) || both {
             self.reload(Side::Local);
         }
     }
@@ -898,7 +958,9 @@ impl App {
         }
     }
 
-    /// Copy the files on the clipboard to the device: into a folder row, or the open folder.
+    /// Paste into the device pane: into a folder row, or the open folder. Device files cut
+    /// or copied in DroidHaul move or copy within the device; files from the PC are copied
+    /// up, or moved when they were cut.
     fn paste(&mut self, into: Option<Row>) {
         if !self.ready() {
             self.toast("Connect the device first", true);
@@ -908,12 +970,26 @@ impl App {
             self.toast("Open a storage or folder on the device first", true);
             return;
         };
+        if let Some((items, cut)) = self.current_clip().map(|c| (c.items.clone(), c.cut)) {
+            self.start_job(Spec::Within { sources: items, dest }, self.options_for(cut), None, None);
+            if cut {
+                // A cut is pasted once.
+                self.retire_clip();
+            }
+            return;
+        }
         match paste::read() {
             Ok(Some((sources, temp))) => {
-                if self.start_job(Spec::Upload { sources, dest }, self.options(), None, temp.clone()).is_none()
-                    && let Some(t) = temp {
+                // Files inside a zip and the like were extracted to a temporary folder: those
+                // can only be copied.
+                let moving = temp.is_none() && paste::is_cut();
+                if self.start_job(Spec::Upload { sources, dest }, self.options_for(moving), None, temp.clone()).is_none() {
+                    if let Some(t) = temp {
                         let _ = std::fs::remove_dir_all(t);
                     }
+                } else if moving {
+                    paste::clear();
+                }
             }
             Ok(None) => self.toast("There are no copied files to paste", false),
             Err(e) => self.toast(format!("Couldn't read the copied files: {e:#}"), true),
@@ -938,7 +1014,7 @@ impl App {
 
     /// Paste into the PC pane: device files copied in DroidHaul go straight there.
     fn paste_local(&mut self, into: Option<Row>) {
-        if let Some(items) = self.current_clip().map(|c| c.items.clone()) {
+        if let Some((items, cut)) = self.current_clip().map(|c| (c.items.clone(), c.cut)) {
             let Some(dest) = self.local_dest(into.as_ref()) else {
                 self.toast("Open a folder on this PC first", true);
                 return;
@@ -947,17 +1023,22 @@ impl App {
                 self.toast("Connect the device first", true);
                 return;
             }
-            self.start_job(Spec::Download { sources: items, dest }, self.options(), None, None);
+            self.start_job(Spec::Download { sources: items, dest }, self.options_for(cut), None, None);
+            if cut {
+                self.retire_clip();
+            }
         } else if paste::has_files() {
             // Only the device can receive files from the PC; say where to paste instead.
             self.toast("To copy these files to the device, click the device pane and paste there", false);
         }
     }
 
-    /// Ctrl+C: put the rows on the Windows clipboard. PC files go on as they are; device
-    /// files are copied into a staging folder only once something pastes them.
-    fn clip_copy(&mut self, side: Side, rows: Vec<Row>) {
+    /// Ctrl+C or Ctrl+X: put the rows on the Windows clipboard. PC files go on as they are;
+    /// device files are copied into a staging folder only once something pastes them. A cut
+    /// is offered as a move: the originals go once whoever pastes reports moving them.
+    fn clip_copy(&mut self, side: Side, rows: Vec<Row>, cut: bool) {
         let count = |n: usize| if n == 1 { "1 item".to_string() } else { format!("{n} items") };
+        let verb = if cut { "Cut" } else { "Copied" };
         match side {
             Side::Local => {
                 if self.local.crumbs.is_empty() {
@@ -968,8 +1049,8 @@ impl App {
                     return;
                 }
                 self.retire_clip();
-                match dragout::copy_existing(files.clone()) {
-                    Ok(()) => self.toast(format!("Copied {}", count(files.len())), false),
+                match dragout::copy_existing(files.clone(), cut) {
+                    Ok(()) => self.toast(format!("{verb} {}", count(files.len())), false),
                     Err(e) => self.toast(format!("Couldn't copy to the clipboard: {e:#}"), true),
                 }
             }
@@ -1008,10 +1089,10 @@ impl App {
                 view.staging = true;
                 view.standby = true;
                 let (snap, control) = (view.snap.clone(), view.control.clone());
-                match dragout::copy_staged(files, snap, control.clone()) {
+                match dragout::copy_staged(files, snap, control.clone(), cut) {
                     Ok((data, state)) => {
-                        self.clip = Some(ClipStage { data, state, items: items.clone(), temp, job });
-                        self.toast(format!("Copied {}. Paste in Explorer or in the PC pane.", count(items.len())), false);
+                        self.clip = Some(ClipStage { data, state, items: items.clone(), temp, job, cut });
+                        self.toast(format!("{verb} {}. Paste in another folder, in the PC pane or in Explorer.", count(items.len())), false);
                     }
                     Err(e) => {
                         control.cancel();
@@ -1040,9 +1121,38 @@ impl App {
     /// Keep the clipboard copy's state in step: once something pastes, its copy shows in the
     /// transfers like any other; once the clipboard holds something else, let it go.
     fn watch_clip(&mut self) {
+        // Something is pasting: its copy goes ahead of anything queued, as it is waited on.
+        let mut pasting = Vec::new();
         for j in &mut self.jobs {
             if j.standby && !j.control.paused() {
                 j.standby = false;
+                if !j.control.cancelled() {
+                    pasting.push(j.id);
+                }
+            }
+        }
+        for id in pasting {
+            self.run_now(id);
+        }
+        // Explorer pasted cut device files and moved them out of the staging folder: the
+        // originals on the device go now, as long as the staged copy was complete.
+        let moved = self.clip.as_ref().is_some_and(|c| c.cut && c.state.moved.load(Ordering::SeqCst));
+        if moved && let Some(c) = self.clip.take() {
+            let staged_ok = self.jobs.iter().find(|j| j.id == c.job).is_some_and(|j| {
+                let s = j.snap.lock().unwrap();
+                s.phase == Phase::Done && s.failed_files == 0
+            });
+            let items = c.items.clone();
+            self.clip = Some(c);
+            self.retire_clip();
+            if staged_ok
+                && let Some(id) = self.start_job(Spec::Delete { targets: items.clone() }, self.options(), None, None)
+                && let Some(v) = self.jobs.iter_mut().find(|j| j.id == id)
+            {
+                v.title = match items.as_slice() {
+                    [one] => format!("Finish moving '{}' (remove the original)", one.entry.name),
+                    many => format!("Finish moving {} items (remove the originals)", many.len()),
+                };
             }
         }
         if self.clip.is_some() && self.clip_check.elapsed() >= Duration::from_secs(1) {
@@ -1310,18 +1420,46 @@ impl App {
             "copy" => {
                 let side = side_of(arg);
                 let rows = if side == Side::Local { self.local.selected_rows() } else { self.device.selected_rows() };
-                self.copy(side, rows, None);
+                self.copy(side, rows, None, false);
+            }
+            "move" => {
+                let side = side_of(arg);
+                let rows = if side == Side::Local { self.local.selected_rows() } else { self.device.selected_rows() };
+                self.copy(side, rows, None, true);
             }
             "delete" => {
                 let rows = self.device.selected_rows();
                 let targets: Vec<RemoteItem> = rows.iter().filter_map(|r| self.remote_item(r)).collect();
                 self.start_job(Spec::Delete { targets }, self.options(), None, None);
             }
-            "measure" | "clipcopy" => {
+            "measure" | "clipcopy" | "clipcut" => {
                 let side = side_of(arg);
                 let rows = if side == Side::Local { self.local.selected_rows() } else { self.device.selected_rows() };
-                if cmd == "measure" { self.measure(side, rows) } else { self.clip_copy(side, rows) }
+                match cmd {
+                    "measure" => self.measure(side, rows),
+                    "clipcopy" => self.clip_copy(side, rows, false),
+                    _ => self.clip_copy(side, rows, true),
+                }
             }
+            // Paste the device files on the clipboard into a PC folder the way Explorer pastes
+            // a cut: cutsim=<folder>
+            "cutsim" => {
+                if let Some(c) = &self.clip {
+                    let _ = std::fs::create_dir_all(arg);
+                    match dragout::simulate_cut_paste(&c.data, PathBuf::from(arg)) {
+                        Ok(moved) => eprintln!("cutsim moved {} top-level items", moved.len()),
+                        Err(e) => eprintln!("cutsim failed: {e:#}"),
+                    }
+                }
+            }
+            // Run the n-th transfer in the list next: runnow=<n>
+            "runnow" => {
+                let id = self.jobs.get(arg.parse::<usize>().unwrap_or(0)).map(|j| j.id);
+                if let Some(id) = id {
+                    self.run_now(id);
+                }
+            }
+            "pauseall" => self.pause_all(),
             "pin" => self.pin_here(side_of(arg)),
             // openpin=<n>@device: entry n of the pin menu (pins first, then suggestions).
             "openpin" => {
@@ -1748,7 +1886,8 @@ impl App {
         ui.label(egui::RichText::new("Shortcuts").font(semibold(SMALL)).color(pal.text2));
         for (k, what) in [
             ("Ctrl+Enter", "Copy selection to the other side"),
-            ("Ctrl+C · Ctrl+V", "Copy · Paste with Explorer"),
+            ("Ctrl+X · Ctrl+C · Ctrl+V", "Cut · Copy · Paste"),
+            ("Shift+drag", "Move instead of copy"),
             ("Space / Ctrl+A", "Check one / all"),
             ("Tab", "Switch pane"),
             ("Del · F2 · F5", "Delete · Rename · Refresh"),
@@ -1783,6 +1922,7 @@ impl App {
             title_icon: icon::DESKTOP,
             root_name: "This PC",
             copy_label: format!("Copy to {short}"),
+            move_label: format!("Move to {short}"),
             copy_to_right: true,
             other_can_receive: ready && !self.device.crumbs.is_empty(),
             can_receive: !self.local.crumbs.is_empty(),
@@ -1800,6 +1940,7 @@ impl App {
             title_icon: if device_name.to_lowercase().contains("tab") { icon::DEVICE_TABLET } else { icon::DEVICE_MOBILE },
             root_name: &device_name,
             copy_label: "Copy to PC".into(),
+            move_label: "Move to PC".into(),
             copy_to_right: false,
             other_can_receive: !self.local.crumbs.is_empty(),
             can_receive: ready && !self.device.crumbs.is_empty(),
@@ -1834,18 +1975,19 @@ impl App {
         let c = mid.center();
         if arrow_button(ui, pos2(c.x, c.y - 26.0), icon::ARROW_RIGHT, to_device, &format!("Copy checked items to {short}")).clicked() {
             let rows = self.local.selected_rows();
-            self.copy(Side::Local, rows, None);
+            self.copy(Side::Local, rows, None, false);
         }
         if arrow_button(ui, pos2(c.x, c.y + 26.0), icon::ARROW_LEFT, to_pc, "Copy checked items to this PC").clicked() {
             let rows = self.device.selected_rows();
-            self.copy(Side::Device, rows, None);
+            self.copy(Side::Device, rows, None, false);
         }
 
         // A floating label while dragging rows.
         if let Some(payload) = egui::DragAndDrop::payload::<pane::DragRows>(ui.ctx())
             && let Some(p) = ui.ctx().pointer_hover_pos() {
                 let n = payload.rows.len();
-                let text = if n == 1 { format!("Copy '{}'", payload.rows[0].name) } else { format!("Copy {n} items") };
+                let verb = if ui.input(|i| i.modifiers.shift) { "Move" } else { "Copy" };
+                let text = if n == 1 { format!("{verb} '{}'", payload.rows[0].name) } else { format!("{verb} {n} items") };
                 let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("drag-label")));
                 let galley = painter.layout_no_wrap(text, font(SMALL), pal.on_accent);
                 let r = Rect::from_min_size(p + vec2(14.0, 10.0), galley.size() + vec2(18.0, 10.0));
@@ -1927,6 +2069,16 @@ impl App {
                                 if icon_button(ui, caret, if self.strip_open { "Hide transfers" } else { "Show all transfers" }, true).clicked() {
                                     self.strip_open = !self.strip_open;
                                 }
+                                if running.len() > 1 {
+                                    if icon_button(ui, icon::STOP_CIRCLE, "Cancel all transfers", true).clicked() {
+                                        self.cancel_all();
+                                    }
+                                    let all_paused = self.jobs.iter().filter(|j| !j.done && !j.standby).all(|j| j.control.paused());
+                                    let (glyph, tip) = if all_paused { (icon::PLAY_CIRCLE, "Resume all") } else { (icon::PAUSE_CIRCLE, "Pause all") };
+                                    if icon_button(ui, glyph, tip, true).clicked() {
+                                        self.pause_all();
+                                    }
+                                }
                                 if queued > 0 {
                                     theme::chip(ui, &format!("+{queued} queued"), pal.chip, pal.text2);
                                 }
@@ -1947,7 +2099,10 @@ impl App {
                                 });
                             }
                             egui::ScrollArea::vertical().max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
-                                let ids: Vec<u64> = self.jobs.iter().rev().filter(|j| !j.standby).map(|j| j.id).collect();
+                                // The queue in the order it runs (the first one is shown above),
+                                // then finished transfers, newest first.
+                                let mut ids: Vec<u64> = self.jobs.iter().filter(|j| !j.done && !j.standby && j.id != id).map(|j| j.id).collect();
+                                ids.extend(self.jobs.iter().rev().filter(|j| j.done && !j.standby && j.id != id).map(|j| j.id));
                                 for id in ids {
                                     ui.horizontal(|ui| self.job_row(ui, id, false));
                                     self.job_details(ui, id);
@@ -1963,6 +2118,7 @@ impl App {
     /// One transfer: direction icon, title, progress, numbers and controls.
     fn job_row(&mut self, ui: &mut Ui, id: u64, primary: bool) {
         let pal = Pal::of(ui.ctx());
+        let running = self.running_job();
         let Some(j) = self.jobs.iter().find(|j| j.id == id) else { return };
         let s = j.snap.lock().unwrap().clone();
         let paused = j.control.paused();
@@ -1973,6 +2129,7 @@ impl App {
             (Spec::Upload { .. }, _) => (icon::ARROW_RIGHT, pal.accent),
             (Spec::Download { .. }, _) => (icon::ARROW_LEFT, pal.accent),
             (Spec::Delete { .. }, _) => (icon::TRASH, pal.accent),
+            (Spec::Within { .. }, _) => (icon::COPY, pal.accent),
         };
         ui.set_height(30.0);
         ui.label(egui::RichText::new(glyph).size(17.0).color(color));
@@ -1989,8 +2146,11 @@ impl App {
             let bar_w = (ui.available_width() - 330.0).clamp(80.0, 420.0);
             let bar_color = if paused || s.phase == Phase::WaitingForDevice { pal.muted } else { pal.accent };
             theme::progress_bar(ui, bar_w, s.fraction(), bar_color);
+            // Another transfer was put ahead of this one: it waits between files.
+            let overtaken = running.is_some_and(|r| r != id) && !paused && matches!(s.phase, Phase::Copying | Phase::Scanning);
             let detail = match s.phase {
                 Phase::Queued => "Waiting for the transfer before it".to_string(),
+                _ if overtaken => "Waiting while another transfer runs first".to_string(),
                 Phase::Scanning => format!("Looking through folders… {} files found", s.total_files),
                 Phase::WaitingForDevice => "Waiting for the device to come back".to_string(),
                 Phase::Paused => "Paused".to_string(),
@@ -2010,6 +2170,10 @@ impl App {
         }
 
         let pause_icon = if paused { icon::PLAY } else { icon::PAUSE };
+        if !finished && !primary && running != Some(id) && icon_button(ui, icon::ARROW_LINE_UP, "Run now", true).clicked() {
+            self.run_now(id);
+            return;
+        }
         if !finished {
             if icon_button(ui, pause_icon, if paused { "Resume" } else { "Pause after the current file" }, true).clicked() {
                 if paused {
@@ -2246,6 +2410,7 @@ impl App {
                 title_icon: icon::DESKTOP,
                 root_name: "This PC",
                 copy_label: String::new(),
+                move_label: String::new(),
                 copy_to_right: true,
                 other_can_receive: ready && !self.device.crumbs.is_empty(),
                 can_receive: !self.local.crumbs.is_empty(),
@@ -2263,6 +2428,7 @@ impl App {
                 title_icon: icon::DEVICE_TABLET,
                 root_name: &device_name,
                 copy_label: String::new(),
+                move_label: String::new(),
                 copy_to_right: false,
                 other_can_receive: !self.local.crumbs.is_empty(),
                 can_receive: ready && !self.device.crumbs.is_empty(),
@@ -2401,7 +2567,7 @@ impl App {
             }
             match &j.spec {
                 Spec::Download { dest, .. } => local |= local_here.as_ref() == Some(dest),
-                Spec::Upload { dest, .. } => device |= device_here.as_ref() == Some(&dest.id),
+                Spec::Upload { dest, .. } | Spec::Within { dest, .. } => device |= device_here.as_ref() == Some(&dest.id),
                 Spec::Delete { .. } => {}
             }
         }

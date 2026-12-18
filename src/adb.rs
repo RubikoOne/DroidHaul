@@ -527,6 +527,21 @@ impl AdbDevice {
         }
     }
 
+    /// Path for `name` in folder `dest_id`, which must not be taken yet.
+    fn free_target(&self, dest_id: &str, name: &str) -> Result<String> {
+        if dest_id == ROOT_ID {
+            bail!("open a storage first");
+        }
+        if name.contains('/') {
+            bail!("names cannot contain '/'");
+        }
+        let target = join(dest_id, name);
+        if self.with_sync(|s| s.stat(&target))?.is_some() {
+            bail!("something named '{name}' is already there");
+        }
+        Ok(target)
+    }
+
     /// Run a shell command that must succeed; stderr becomes the error.
     fn run(&self, cmd: &str) -> Result<String> {
         let (code, out, err) = self.shell(cmd)?;
@@ -690,6 +705,27 @@ impl Backend for AdbDevice {
         }
         self.run(&format!("mv -- {} {}", shell_quote(&entry.id), shell_quote(&target)))?;
         Ok(target)
+    }
+
+    fn move_within(&self, entry: &Entry, dest_id: &str, name: &str) -> Result<bool> {
+        let target = self.free_target(dest_id, name)?;
+        self.run(&format!("mv -- {} {}", shell_quote(&entry.id), shell_quote(&target))).context("could not move it")?;
+        Ok(true)
+    }
+
+    fn copy_within(&self, entry: &Entry, dest_id: &str, name: &str) -> Result<bool> {
+        let target = self.free_target(dest_id, name)?;
+        let (from, to) = (shell_quote(&entry.id), shell_quote(&target));
+        // Keep modification times where the device's cp knows how.
+        let kept = self.run(&format!("cp -r --preserve=t -- {from} {to}"));
+        if let Err(e) = kept {
+            let text = format!("{e:#}").to_lowercase();
+            if !(text.contains("preserve") || text.contains("unknown option") || text.contains("invalid option") || text.contains("unrecognized")) {
+                return Err(e.context("could not copy it"));
+            }
+            self.run(&format!("cp -r -- {from} {to}")).context("could not copy it")?;
+        }
+        Ok(true)
     }
 
     fn is_disconnect(&self, err: &anyhow::Error) -> bool {

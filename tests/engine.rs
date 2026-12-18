@@ -10,7 +10,7 @@ use fake::{FakeDevice, Fault, STORAGE, TempDir, bytes, run};
 const BIG: usize = 9 * 1024 * 1024; // above the engine's temporary-name threshold
 
 fn opts(conflict: Conflict) -> Options {
-    Options { conflict, verify: false, retries: 3 }
+    Options { conflict, verify: false, retries: 3, remove_source: false }
 }
 
 fn no_leftovers(names: &[String]) {
@@ -460,4 +460,310 @@ fn cancel_stops_the_job() {
     assert_eq!(s.phase, Phase::Cancelled);
     assert!(s.summary.starts_with("Cancelled"), "{}", s.summary);
     assert!(dev.names(&format!("{dir}/f")).len() < 5);
+}
+
+// ---------------------------------------------------------------------------
+// Moves: originals go only once their copy is confirmed
+
+fn moving(conflict: Conflict) -> Options {
+    Options { remove_source: true, ..opts(conflict) }
+}
+
+static NEXT_JOB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(100);
+
+/// Runs a copy or move within the device. Returns its result and its job ID.
+fn within_job(dev: &FakeDevice, sources: &[&str], dest: &str, o: Options) -> (droidhaul::transfer::Snapshot, u64) {
+    let id = NEXT_JOB.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let sources = sources.iter().map(|p| dev.item(p)).collect();
+    let mut job = Job::new(id, Spec::Within { sources, dest: dev.dir(dest) }, o);
+    (run(&mut job, dev), id)
+}
+
+fn within(dev: &FakeDevice, sources: &[&str], dest: &str, o: Options) -> droidhaul::transfer::Snapshot {
+    within_job(dev, sources, dest, o).0
+}
+
+/// The temporary folder a relaying job uses is gone once it ends.
+fn relay_folder_gone(job: u64) -> bool {
+    !std::env::temp_dir().join("droidhaul-relay").join(format!("{}-{job}", std::process::id())).exists()
+}
+
+#[test]
+fn move_to_pc_removes_device_originals_and_empty_folders() {
+    let dev = FakeDevice::new();
+    let album = format!("{STORAGE}/DCIM/Album");
+    dev.put_file(&format!("{album}/a.jpg"), &bytes(5000, 1));
+    dev.put_file(&format!("{album}/sub/b.jpg"), &bytes(7000, 2));
+    let pc = TempDir::new("move-down");
+
+    let s = download(&dev, &[&album], pc.path(), moving(Conflict::SkipSameSize));
+
+    assert_eq!(s.phase, Phase::Done, "{}", s.summary);
+    assert_eq!((s.copied_files, s.failed_files, s.kept_originals), (2, 0, 0), "{:?}", s.problems);
+    assert!(s.summary.contains("moved"), "{}", s.summary);
+    assert_eq!(fs::read(pc.path().join("Album/sub/b.jpg")).unwrap(), bytes(7000, 2));
+    assert!(!dev.exists(&album), "the emptied folder should be gone");
+    assert!(dev.exists(&format!("{STORAGE}/DCIM")));
+}
+
+#[test]
+fn move_to_pc_keeps_originals_that_did_not_copy() {
+    let dev = FakeDevice::new();
+    let dir = format!("{STORAGE}/Download");
+    dev.put_file(&format!("{dir}/one.bin"), &bytes(1000, 1));
+    dev.put_file(&format!("{dir}/two.bin"), &bytes(1000, 2));
+    dev.queue_download_faults([Fault::Error("read error".into())]);
+    let pc = TempDir::new("move-down-fail");
+
+    let o = Options { retries: 0, ..moving(Conflict::SkipSameSize) };
+    let s = download(&dev, &[&format!("{dir}/one.bin"), &format!("{dir}/two.bin")], pc.path(), o);
+
+    assert_eq!((s.copied_files, s.failed_files), (1, 1), "{:?}", s.problems);
+    assert!(dev.exists(&format!("{dir}/one.bin")), "a file that failed must stay");
+    assert!(!dev.exists(&format!("{dir}/two.bin")));
+}
+
+#[test]
+fn move_to_pc_removes_originals_already_there() {
+    let dev = FakeDevice::new();
+    let file = format!("{STORAGE}/Download/same.bin");
+    dev.put_file(&file, &bytes(3000, 4));
+    let pc = TempDir::new("move-down-same");
+    pc.write("same.bin", &bytes(3000, 4));
+
+    let s = download(&dev, &[&file], pc.path(), moving(Conflict::SkipSameSize));
+
+    assert_eq!(s.skipped_files, 1, "{:?}", s.problems);
+    assert!(!dev.exists(&file), "an identical copy is already on the PC, so the original goes");
+}
+
+#[test]
+fn move_keeps_an_original_when_a_different_file_of_the_same_size_is_there() {
+    let dev = FakeDevice::new();
+    let file = format!("{STORAGE}/Download/photo.jpg");
+    dev.put_file(&file, &bytes(3000, 4));
+    let pc = TempDir::new("move-down-clash");
+    pc.write("photo.jpg", &bytes(3000, 9));
+
+    let s = download(&dev, &[&file], pc.path(), moving(Conflict::SkipSameSize));
+
+    assert_eq!(s.skipped_files, 1, "{:?}", s.problems);
+    assert!(dev.exists(&file), "the contents differ, so the original must stay");
+    assert_eq!(fs::read(pc.path().join("photo.jpg")).unwrap(), bytes(3000, 9), "the PC file is untouched");
+}
+
+#[test]
+fn move_up_keeps_an_original_when_a_different_file_of_the_same_size_is_there() {
+    let dev = FakeDevice::new();
+    let dest = format!("{STORAGE}/Download");
+    dev.put_file(&format!("{dest}/a.bin"), &bytes(2000, 1));
+    dev.put_file(&format!("{dest}/b.bin"), &bytes(2000, 2));
+    let pc = TempDir::new("move-up-clash");
+    let same = pc.write("a.bin", &bytes(2000, 1));
+    let different = pc.write("b.bin", &bytes(2000, 7));
+
+    let s = upload(&dev, vec![same.clone(), different.clone()], &dest, moving(Conflict::SkipSameSize));
+
+    assert_eq!(s.skipped_files, 2, "{:?}", s.problems);
+    assert!(!same.exists(), "identical on the device, so the original goes");
+    assert!(different.exists(), "the contents differ, so the original must stay");
+}
+
+#[test]
+fn move_to_device_removes_pc_originals() {
+    let dev = FakeDevice::new();
+    let dest = format!("{STORAGE}/Download");
+    dev.mkdirs(&dest);
+    let pc = TempDir::new("move-up");
+    pc.write("Trip/a.txt", b"hello");
+    pc.write("Trip/deep/b.bin", &bytes(50_000, 3));
+
+    let s = upload(&dev, vec![pc.path().join("Trip")], &dest, moving(Conflict::SkipSameSize));
+
+    assert_eq!(s.phase, Phase::Done, "{}", s.summary);
+    assert_eq!((s.copied_files, s.failed_files, s.kept_originals), (2, 0, 0), "{:?}", s.problems);
+    assert_eq!(dev.read(&format!("{dest}/Trip/deep/b.bin")).unwrap(), bytes(50_000, 3));
+    assert!(!pc.path().join("Trip").exists(), "left behind: {:?}", pc.all_names());
+}
+
+#[test]
+fn move_to_device_keeps_a_file_whose_copy_never_checked_out() {
+    let dev = FakeDevice::new();
+    let dest = format!("{STORAGE}/Download");
+    dev.mkdirs(&dest);
+    let pc = TempDir::new("move-up-bad");
+    let bad = pc.write("bad.bin", &bytes(40_000, 5));
+    let good = pc.write("good.bin", &bytes(40_000, 6));
+    // Every attempt at bad.bin is stored short.
+    dev.queue_upload_faults([Fault::Truncate, Fault::None, Fault::Truncate, Fault::Truncate]);
+
+    let s = upload(&dev, vec![bad.clone(), good.clone()], &dest, Options { retries: 1, ..moving(Conflict::SkipSameSize) });
+
+    assert_eq!(s.failed_files, 1, "{:?}", s.problems);
+    assert!(bad.exists(), "the original of a failed copy must stay");
+    assert!(!good.exists());
+}
+
+// ---------------------------------------------------------------------------
+// Copying and moving within the device
+
+#[test]
+fn copy_within_uses_the_device_and_checks_the_result() {
+    let dev = FakeDevice::new();
+    dev.put_file(&format!("{STORAGE}/Music/Album/01.flac"), &bytes(20_000, 1));
+    dev.put_file(&format!("{STORAGE}/Music/Album/cd2/02.flac"), &bytes(30_000, 2));
+    dev.mkdirs(&format!("{STORAGE}/Backup"));
+
+    let s = within(&dev, &[&format!("{STORAGE}/Music/Album")], &format!("{STORAGE}/Backup"), opts(Conflict::SkipSameSize));
+
+    assert_eq!(s.phase, Phase::Done, "{}", s.summary);
+    assert_eq!((s.copied_files, s.failed_files), (1, 0), "{:?}", s.problems);
+    assert!(dev.native_calls() > 0);
+    assert_eq!(dev.read(&format!("{STORAGE}/Backup/Album/cd2/02.flac")).unwrap(), bytes(30_000, 2));
+    assert!(dev.exists(&format!("{STORAGE}/Music/Album/01.flac")), "a copy leaves the original");
+}
+
+#[test]
+fn move_within_uses_the_device() {
+    let dev = FakeDevice::new();
+    dev.put_file(&format!("{STORAGE}/Download/a.pdf"), &bytes(9000, 1));
+    dev.mkdirs(&format!("{STORAGE}/Documents"));
+
+    let s = within(&dev, &[&format!("{STORAGE}/Download/a.pdf")], &format!("{STORAGE}/Documents"), moving(Conflict::SkipSameSize));
+
+    assert_eq!((s.copied_files, s.failed_files), (1, 0), "{:?}", s.problems);
+    assert!(s.summary.contains("1 item moved"), "{}", s.summary);
+    assert!(!dev.exists(&format!("{STORAGE}/Download/a.pdf")));
+    assert_eq!(dev.read(&format!("{STORAGE}/Documents/a.pdf")).unwrap(), bytes(9000, 1));
+}
+
+#[test]
+fn copy_within_relays_through_the_pc_when_the_device_cannot() {
+    let dev = FakeDevice::new();
+    dev.set_native(false);
+    dev.put_file(&format!("{STORAGE}/Music/Album/01.flac"), &bytes(20_000, 1));
+    dev.put_file(&format!("{STORAGE}/Music/Album/cd2/02.flac"), &bytes(BIG, 2));
+    dev.mkdirs(&format!("{STORAGE}/Backup"));
+
+    let (s, job) = within_job(&dev, &[&format!("{STORAGE}/Music/Album")], &format!("{STORAGE}/Backup"), opts(Conflict::SkipSameSize));
+
+    assert_eq!(s.phase, Phase::Done, "{}", s.summary);
+    assert_eq!((s.copied_files, s.failed_files), (2, 0), "{:?}", s.problems);
+    assert_eq!(dev.read(&format!("{STORAGE}/Backup/Album/01.flac")).unwrap(), bytes(20_000, 1));
+    assert_eq!(dev.read(&format!("{STORAGE}/Backup/Album/cd2/02.flac")).unwrap(), bytes(BIG, 2));
+    assert!(dev.exists(&format!("{STORAGE}/Music/Album/cd2/02.flac")));
+    assert!((s.fraction() - 1.0).abs() < 1e-6, "progress ends full: {}", s.fraction());
+    assert!(relay_folder_gone(job));
+    no_leftovers(&dev.all_names());
+}
+
+#[test]
+fn move_within_relays_and_removes_the_originals() {
+    let dev = FakeDevice::new();
+    dev.set_native(false);
+    dev.put_file(&format!("{STORAGE}/DCIM/Trip/a.jpg"), &bytes(4000, 1));
+    dev.put_file(&format!("{STORAGE}/DCIM/Trip/b.jpg"), &bytes(5000, 2));
+    dev.mkdirs(&format!("{STORAGE}/Pictures"));
+
+    let (s, job) = within_job(&dev, &[&format!("{STORAGE}/DCIM/Trip")], &format!("{STORAGE}/Pictures"), moving(Conflict::SkipSameSize));
+
+    assert_eq!((s.copied_files, s.failed_files, s.kept_originals), (2, 0, 0), "{:?}", s.problems);
+    assert!(!dev.exists(&format!("{STORAGE}/DCIM/Trip")));
+    assert_eq!(dev.read(&format!("{STORAGE}/Pictures/Trip/b.jpg")).unwrap(), bytes(5000, 2));
+    assert!(relay_folder_gone(job));
+}
+
+#[test]
+fn moving_into_an_existing_folder_merges() {
+    let dev = FakeDevice::new();
+    dev.put_file(&format!("{STORAGE}/A/Photos/new.jpg"), &bytes(1000, 1));
+    dev.put_file(&format!("{STORAGE}/A/Photos/same.jpg"), &bytes(2000, 2));
+    dev.put_file(&format!("{STORAGE}/B/Photos/same.jpg"), &bytes(2000, 2));
+    dev.put_file(&format!("{STORAGE}/B/Photos/old.jpg"), &bytes(3000, 3));
+
+    let s = within(&dev, &[&format!("{STORAGE}/A/Photos")], &format!("{STORAGE}/B"), moving(Conflict::SkipSameSize));
+
+    assert_eq!(s.failed_files, 0, "{:?}", s.problems);
+    let mut names = dev.names(&format!("{STORAGE}/B/Photos"));
+    names.sort();
+    assert_eq!(names, ["new.jpg", "old.jpg", "same.jpg"]);
+    assert!(!dev.exists(&format!("{STORAGE}/A/Photos")), "everything was moved or already there");
+}
+
+#[test]
+fn copying_next_to_the_original_picks_a_new_name() {
+    let dev = FakeDevice::new();
+    let dir = format!("{STORAGE}/Download");
+    dev.put_file(&format!("{dir}/a.txt"), b"abc");
+
+    let s = within(&dev, &[&format!("{dir}/a.txt")], &dir, opts(Conflict::SkipSameSize));
+
+    assert_eq!((s.copied_files, s.failed_files), (1, 0), "{:?}", s.problems);
+    let mut names = dev.names(&dir);
+    names.sort();
+    assert_eq!(names, ["a (2).txt", "a.txt"]);
+}
+
+#[test]
+fn a_folder_cannot_move_into_itself() {
+    let dev = FakeDevice::new();
+    dev.put_file(&format!("{STORAGE}/A/sub/x.txt"), b"x");
+
+    let s = within(&dev, &[&format!("{STORAGE}/A")], &format!("{STORAGE}/A/sub"), moving(Conflict::SkipSameSize));
+
+    assert_eq!(s.failed_files, 1);
+    assert!(dev.exists(&format!("{STORAGE}/A/sub/x.txt")));
+}
+
+#[test]
+fn replacing_within_never_loses_the_old_file_and_leaves_nothing_behind() {
+    let dev = FakeDevice::new();
+    dev.put_file(&format!("{STORAGE}/A/f.bin"), &bytes(800, 1));
+    dev.put_file(&format!("{STORAGE}/B/f.bin"), &bytes(600, 2));
+
+    let s = within(&dev, &[&format!("{STORAGE}/A/f.bin")], &format!("{STORAGE}/B"), opts(Conflict::Replace));
+
+    assert_eq!((s.copied_files, s.failed_files), (1, 0), "{:?}", s.problems);
+    assert_eq!(dev.names(&format!("{STORAGE}/B")), ["f.bin"]);
+    assert_eq!(dev.read(&format!("{STORAGE}/B/f.bin")).unwrap(), bytes(800, 1));
+}
+
+#[test]
+fn move_survives_a_disconnect() {
+    let dev = FakeDevice::new();
+    let dir = format!("{STORAGE}/DCIM/Camera");
+    for i in 0..4u8 {
+        dev.put_file(&format!("{dir}/p{i}.jpg"), &bytes(BIG, i));
+    }
+    dev.queue_download_faults([Fault::None, Fault::Disconnect]);
+    let pc = TempDir::new("move-disconnect");
+
+    let s = download(&dev, &[&dir], pc.path(), moving(Conflict::SkipSameSize));
+
+    assert_eq!((s.copied_files, s.failed_files, s.kept_originals), (4, 0, 0), "{:?}", s.problems);
+    for i in 0..4u8 {
+        assert_eq!(fs::read(pc.path().join(format!("Camera/p{i}.jpg"))).unwrap(), bytes(BIG, i));
+    }
+    assert!(!dev.exists(&dir));
+    let parts: Vec<_> = pc.all_names().into_iter().filter(|n| n.ends_with(PART_SUFFIX)).collect();
+    assert!(parts.is_empty(), "{parts:?}");
+}
+
+#[test]
+fn relay_survives_a_disconnect() {
+    let dev = FakeDevice::new();
+    dev.set_native(false);
+    dev.put_file(&format!("{STORAGE}/A/Trip/a.bin"), &bytes(BIG, 1));
+    dev.put_file(&format!("{STORAGE}/A/Trip/b.bin"), &bytes(BIG, 2));
+    dev.mkdirs(&format!("{STORAGE}/B"));
+    dev.queue_upload_faults([Fault::Disconnect]);
+
+    let (s, job) = within_job(&dev, &[&format!("{STORAGE}/A/Trip")], &format!("{STORAGE}/B"), moving(Conflict::SkipSameSize));
+
+    assert_eq!((s.copied_files, s.failed_files, s.kept_originals), (2, 0, 0), "{:?}", s.problems);
+    assert_eq!(dev.read(&format!("{STORAGE}/B/Trip/a.bin")).unwrap(), bytes(BIG, 1));
+    assert_eq!(dev.read(&format!("{STORAGE}/B/Trip/b.bin")).unwrap(), bytes(BIG, 2));
+    assert!(!dev.exists(&format!("{STORAGE}/A/Trip")));
+    assert!(relay_folder_gone(job));
+    no_leftovers(&dev.all_names());
 }

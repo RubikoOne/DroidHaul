@@ -65,6 +65,9 @@ struct State {
     free: Option<u64>,
     batch: usize,
     batch_calls: u32,
+    /// Copies and moves within the device without the data leaving it.
+    native: bool,
+    native_calls: u32,
 }
 
 pub struct FakeDevice {
@@ -85,6 +88,8 @@ impl FakeDevice {
                 free: None,
                 batch: 1,
                 batch_calls: 0,
+                native: true,
+                native_calls: 0,
             }),
         };
         dev.insert(None, STORAGE, true, Vec::new());
@@ -110,6 +115,16 @@ impl FakeDevice {
     }
     pub fn batch_calls(&self) -> u32 {
         self.s.borrow().batch_calls
+    }
+    pub fn set_native(&self, yes: bool) {
+        self.s.borrow_mut().native = yes;
+    }
+    pub fn native_calls(&self) -> u32 {
+        self.s.borrow().native_calls
+    }
+    /// Whether anything is at `path`.
+    pub fn exists(&self, path: &str) -> bool {
+        self.lookup(path).is_some()
     }
 
     /// Plug back in. Every object gets a new ID.
@@ -371,6 +386,50 @@ impl Backend for FakeDevice {
         }
         self.s.borrow_mut().objs.get_mut(&id).unwrap().name = new_name.to_string();
         Ok(self.id_str(id))
+    }
+
+    fn move_within(&self, entry: &Entry, dest_id: &str, name: &str) -> Result<bool> {
+        self.check_connected()?;
+        if !self.s.borrow().native {
+            return Ok(false);
+        }
+        self.s.borrow_mut().native_calls += 1;
+        let id = self.parse(&entry.id)?;
+        let dest = self.parse_dir(dest_id)?;
+        if self.child(dest, name).is_some() {
+            bail!("'{name}' already exists");
+        }
+        let mut s = self.s.borrow_mut();
+        let o = s.objs.get_mut(&id).unwrap();
+        o.parent = dest;
+        o.name = name.to_string();
+        Ok(true)
+    }
+
+    fn copy_within(&self, entry: &Entry, dest_id: &str, name: &str) -> Result<bool> {
+        self.check_connected()?;
+        if !self.s.borrow().native {
+            return Ok(false);
+        }
+        self.s.borrow_mut().native_calls += 1;
+        let id = self.parse(&entry.id)?;
+        let dest = self.parse_dir(dest_id)?;
+        if self.child(dest, name).is_some() {
+            bail!("'{name}' already exists");
+        }
+        let mut todo = vec![(id, dest, Some(name.to_string()))];
+        while let Some((id, parent, rename)) = todo.pop() {
+            let (obj_name, is_dir, data, modified) = {
+                let s = self.s.borrow();
+                let o = &s.objs[&id];
+                (o.name.clone(), o.is_dir, o.data.clone(), o.modified)
+            };
+            let copy = self.insert(parent, rename.as_deref().unwrap_or(&obj_name), is_dir, data);
+            self.s.borrow_mut().objs.get_mut(&copy).unwrap().modified = modified;
+            let children: Vec<u64> = self.s.borrow().objs.iter().filter(|(_, o)| o.parent == Some(id)).map(|(c, _)| *c).collect();
+            todo.extend(children.into_iter().map(|c| (c, Some(copy), None)));
+        }
+        Ok(true)
     }
 
     fn is_disconnect(&self, err: &anyhow::Error) -> bool {

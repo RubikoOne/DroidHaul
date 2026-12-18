@@ -70,11 +70,14 @@ pub struct Options {
     pub verify: bool,
     /// Extra attempts for a file that fails.
     pub retries: u32,
+    /// Move rather than copy: once a file is confirmed at the destination, delete the
+    /// original, then any source folders left empty.
+    pub remove_source: bool,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { conflict: Conflict::SkipSameSize, verify: false, retries: 3 }
+        Options { conflict: Conflict::SkipSameSize, verify: false, retries: 3, remove_source: false }
     }
 }
 
@@ -99,6 +102,8 @@ pub enum Spec {
     Upload { sources: Vec<PathBuf>, dest: RemoteDir },
     Download { sources: Vec<RemoteItem>, dest: PathBuf },
     Delete { targets: Vec<RemoteItem> },
+    /// Copy or move items into another folder of the same device.
+    Within { sources: Vec<RemoteItem>, dest: RemoteDir },
 }
 
 impl Spec {
@@ -124,6 +129,21 @@ impl Spec {
                 [one] => format!("Delete '{}'", one.entry.name),
                 many => format!("Delete {}", count(many.len())),
             },
+            Spec::Within { sources, dest } => {
+                let what = match sources.as_slice() {
+                    [one] => format!("'{}'", one.entry.name),
+                    many => count(many.len()),
+                };
+                format!("Copy {what} to {}", dest.path.last().map(String::as_str).unwrap_or("device"))
+            }
+        }
+    }
+
+    /// The device folder this job writes into, if it writes to the device.
+    fn remote_dest(&self) -> Option<&RemoteDir> {
+        match self {
+            Spec::Upload { dest, .. } | Spec::Within { dest, .. } => Some(dest),
+            _ => None,
         }
     }
 
@@ -185,6 +205,8 @@ pub struct Snapshot {
     pub rate: f64,
     pub problems: Vec<Problem>,
     pub retries: u64,
+    /// Moves: originals that stayed where they were although their copy is fine.
+    pub kept_originals: u64,
     pub summary: String,
 }
 
@@ -253,13 +275,31 @@ struct Node {
 }
 
 enum Kind {
-    MakeRemoteDir { node: usize },
+    /// `src` is the PC folder it mirrors, removed after a move once it is empty.
+    MakeRemoteDir { node: usize, src: Option<PathBuf> },
     /// `redo` names a copy that failed the final check and must be replaced whatever the
     /// conflict setting says.
     Upload { src: PathBuf, node: usize, redo: Option<String> },
-    MakeLocalDir { path: PathBuf },
+    /// `src` is the device folder it mirrors, removed after a move once it is empty.
+    MakeLocalDir { path: PathBuf, src: Option<RemoteItem> },
     Download { item: RemoteItem, dest: PathBuf },
     Delete { item: RemoteItem },
+    /// One picked item of a copy or move within the device, into the root node.
+    Within { item: RemoteItem },
+    /// Relaying through the PC (the device can't copy or move by itself): first leg, the
+    /// file into a temporary folder; an `Upload` of that file follows.
+    Fetch { item: RemoteItem, dest: PathBuf },
+    /// Relaying a device folder: make `node` and queue its contents.
+    RelayDir { item: RemoteItem, node: usize },
+}
+
+/// Removing an original after a move.
+#[derive(Clone)]
+enum Cleanup {
+    LocalFile(PathBuf, String),
+    LocalDir(PathBuf),
+    DeviceFile(RemoteItem, String),
+    DeviceDir(RemoteItem),
 }
 
 struct Item {
@@ -280,6 +320,8 @@ enum Outcome {
     /// A folder created or merged into; not counted as a file.
     Folder,
     Skipped(String),
+    /// Skipped because an identical file is already there: as good as copied for a move.
+    Same(String),
     Failed(String),
 }
 
@@ -311,6 +353,14 @@ pub struct Job {
     ids_stale: bool,
     /// The device refused to rename a file; upload under final names directly.
     no_rename: bool,
+    /// Items whose copy is confirmed at the destination (moves remove their originals).
+    confirmed: HashSet<usize>,
+    cleanup: Option<VecDeque<Cleanup>>,
+    /// The device can't copy or move by itself: relay through the PC.
+    no_native: bool,
+    /// Relayed files in the temporary folder -> the device item they came from.
+    relay_src: HashMap<PathBuf, RemoteItem>,
+    relay_count: usize,
 }
 
 /// Files at least this big go up under a temporary name and are renamed once complete, so
@@ -324,9 +374,12 @@ const BATCH_BYTES_MAX: u64 = 8 * 1024 * 1024;
 
 impl Job {
     pub fn new(id: u64, spec: Spec, opts: Options) -> Job {
-        let title = spec.title();
+        let mut title = spec.title();
+        if opts.remove_source && !matches!(spec, Spec::Delete { .. }) {
+            title = title.replacen("Copy", "Move", 1);
+        }
         let mut nodes = Vec::new();
-        if let Spec::Upload { dest, .. } = &spec {
+        if let Some(dest) = spec.remote_dest() {
             nodes.push(Node {
                 parent: None,
                 name: dest.path.last().cloned().unwrap_or_default(),
@@ -355,6 +408,11 @@ impl Job {
             redone: HashMap::new(),
             ids_stale: false,
             no_rename: false,
+            confirmed: HashSet::new(),
+            cleanup: None,
+            no_native: false,
+            relay_src: HashMap::new(),
+            relay_count: 0,
         }
     }
 
@@ -474,6 +532,23 @@ impl Job {
                     }
                 };
             }
+            // A move ends by removing the originals of everything confirmed.
+            if self.opts.remove_source && !matches!(self.spec, Spec::Delete { .. }) {
+                if self.cleanup.is_none() {
+                    self.cleanup = Some(self.plan_cleanup());
+                }
+                if let Some(c) = self.cleanup.as_mut().unwrap().pop_front() {
+                    return match self.clean(dev, c.clone()) {
+                        Ok(()) => Step::Continue,
+                        Err(e) if dev.is_disconnect(&e) => {
+                            self.cleanup.as_mut().unwrap().push_front(c);
+                            self.set_waiting(true);
+                            Step::Disconnected
+                        }
+                        Err(_) => Step::Continue,
+                    };
+                }
+            }
             self.finish(Phase::Done);
             return Step::Finished;
         }
@@ -500,6 +575,14 @@ impl Job {
 
         match self.run_item(dev, index) {
             Ok(outcome) => {
+                // Uploads are confirmed by the final folder check instead.
+                let confirmed = matches!(
+                    (&self.items[index].kind, &outcome),
+                    (Kind::Download { .. }, Outcome::Copied | Outcome::Same(_)) | (Kind::Upload { .. } | Kind::Within { .. }, Outcome::Same(_))
+                );
+                if confirmed {
+                    self.confirmed.insert(index);
+                }
                 self.record(&shown, size, outcome);
                 self.next += 1;
                 self.attempt = 0;
@@ -556,7 +639,7 @@ impl Job {
                     s.copied_bytes += size;
                 }
                 Outcome::Folder => {}
-                Outcome::Skipped(reason) => {
+                Outcome::Skipped(reason) | Outcome::Same(reason) => {
                     s.skipped_files += 1;
                     s.problems.push(Problem { path: shown.to_string(), message: reason, failed: false });
                 }
@@ -570,6 +653,12 @@ impl Job {
 
     fn finish(&mut self, phase: Phase) {
         let is_delete = matches!(self.spec, Spec::Delete { .. });
+        let noun = if matches!(self.spec, Spec::Within { .. }) { "item" } else { "file" };
+        let verb = if self.opts.remove_source && !is_delete { "moved" } else { "copied" };
+        let relay = self.relay_root();
+        if relay.exists() {
+            let _ = fs::remove_dir_all(&relay);
+        }
         self.update(|s| {
             if s.phase.finished() {
                 return;
@@ -580,13 +669,16 @@ impl Job {
             let mut parts = vec![if is_delete {
                 format!("{} deleted", plural(s.copied_files, "item"))
             } else {
-                format!("{} copied", plural(s.copied_files, "file"))
+                format!("{} {verb}", plural(s.copied_files, noun))
             }];
             if !is_delete {
                 parts[0] += &format!(" ({})", crate::human_size(s.copied_bytes));
             }
             if s.skipped_files > 0 {
                 parts.push(format!("{} skipped", s.skipped_files));
+            }
+            if s.kept_originals > 0 {
+                parts.push(format!("{} originals kept", s.kept_originals));
             }
             if s.failed_files > 0 {
                 parts.push(format!("{} FAILED", s.failed_files));
@@ -630,6 +722,18 @@ impl Job {
                 self.check_space(dev, &dest)?;
                 self.planned = true;
             }
+            Spec::Within { sources, .. } => {
+                for t in sources {
+                    let shown = t.entry.name.clone();
+                    let size = if t.entry.is_dir { 0 } else { t.entry.size };
+                    self.items.push(Item { kind: Kind::Within { item: t }, shown, size: 0 });
+                    self.update(|s| {
+                        s.total_files += 1;
+                        s.total_bytes += size;
+                    });
+                }
+                self.planned = true;
+            }
             Spec::Delete { targets } => {
                 for t in targets {
                     let shown = t.entry.name.clone();
@@ -645,7 +749,8 @@ impl Job {
                         let local = self.local_target(&dest, &src.entry.name);
                         let shown = src.entry.name.clone();
                         if src.entry.is_dir {
-                            self.items.push(Item { kind: Kind::MakeLocalDir { path: local.clone() }, shown: shown.clone(), size: 0 });
+                            let kind = Kind::MakeLocalDir { path: local.clone(), src: Some(src.clone()) };
+                            self.items.push(Item { kind, shown: shown.clone(), size: 0 });
                             self.scan.push_back(ScanTask { dir: src, local, shown });
                         } else {
                             self.add_download(src, local, shown);
@@ -668,7 +773,7 @@ impl Job {
                                 let item = RemoteItem { entry: child, path };
                                 if item.entry.is_dir {
                                     self.items.push(Item {
-                                        kind: Kind::MakeLocalDir { path: local.clone() },
+                                        kind: Kind::MakeLocalDir { path: local.clone(), src: Some(item.clone()) },
                                         shown: shown.clone(),
                                         size: 0,
                                     });
@@ -747,7 +852,7 @@ impl Job {
         if meta.is_dir() {
             let node = self.nodes.len();
             self.nodes.push(Node { parent: Some(parent), name: file_name(src)?, id: None, listing: None, failed: None });
-            self.items.push(Item { kind: Kind::MakeRemoteDir { node }, shown: shown.clone(), size: 0 });
+            self.items.push(Item { kind: Kind::MakeRemoteDir { node, src: Some(src.to_path_buf()) }, shown: shown.clone(), size: 0 });
             let mut children: Vec<_> = match fs::read_dir(src) {
                 Ok(rd) => rd.filter_map(|e| e.ok()).collect(),
                 Err(e) => {
@@ -798,12 +903,37 @@ impl Job {
 
     fn run_item(&mut self, dev: &dyn Backend, index: usize) -> Result<Outcome> {
         match &self.items[index].kind {
-            Kind::MakeRemoteDir { node } => self.make_remote_dir(dev, *node),
+            Kind::MakeRemoteDir { node, .. } => self.make_remote_dir(dev, *node),
             Kind::Upload { src, node, redo } => {
                 let (src, node, redo) = (src.clone(), *node, redo.clone());
+                // The first leg of a relay failed and was counted already.
+                if self.relay_src.contains_key(&src) && !src.exists() {
+                    return Ok(Outcome::Folder);
+                }
                 self.upload(dev, index, &src, node, redo)
             }
-            Kind::MakeLocalDir { path } => {
+            Kind::Within { item } => {
+                let item = item.clone();
+                self.within(dev, index, item)
+            }
+            Kind::Fetch { item, dest } => {
+                let (item, dest) = (item.clone(), dest.clone());
+                if let Some(dir) = dest.parent() {
+                    fs::create_dir_all(dir).context("could not make a temporary folder on this PC")?;
+                }
+                // Left by an earlier attempt.
+                let _ = fs::remove_file(&dest);
+                // Counted as a file once it lands on the device, not here.
+                match self.download(dev, item, &dest)? {
+                    Outcome::Copied => Ok(Outcome::Folder),
+                    other => Ok(other),
+                }
+            }
+            Kind::RelayDir { item, node } => {
+                let (item, node) = (item.clone(), *node);
+                self.relay_dir(dev, index, item, node)
+            }
+            Kind::MakeLocalDir { path, .. } => {
                 let path = path.clone();
                 match fs::metadata(&path) {
                     Ok(m) if m.is_dir() => {}
@@ -830,6 +960,259 @@ impl Job {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // Copying and moving within the device
+
+    /// One picked item: let the device copy or move it itself, and check the result; or,
+    /// when it can't (or a folder has to be merged), relay it through the PC.
+    fn within(&mut self, dev: &dyn Backend, index: usize, item: RemoteItem) -> Result<Outcome> {
+        let moving = self.opts.remove_source;
+        let dest = self.spec.remote_dest().cloned().ok_or_else(|| anyhow!("no destination"))?;
+        let parent = &item.path[..item.path.len().saturating_sub(1)];
+        let same_folder = same_names(parent, &dest.path);
+        if item.entry.is_dir && dest.path.len() >= item.path.len() && same_names(&dest.path[..item.path.len()], &item.path) {
+            return Ok(Outcome::Failed("a folder can't go inside itself".into()));
+        }
+        if moving && same_folder {
+            return Ok(Outcome::Skipped("already in this folder".into()));
+        }
+        let entry = if self.attempt > 0 || self.ids_stale {
+            self.fresh_entry(dev, &item)?.ok_or_else(|| anyhow!("it is no longer on the device"))?
+        } else {
+            item.entry.clone()
+        };
+        let item = RemoteItem { entry: entry.clone(), path: item.path };
+        let dest_id = self.node_id(dev, 0)?;
+        self.nodes[0].listing = None;
+        let existing = self.listing(dev, 0)?.get(&entry.name.to_lowercase()).cloned();
+        let unique = |job: &mut Job| -> Result<String> {
+            let listing = job.listing(dev, 0)?;
+            Ok(unique_name(&entry.name, |n| listing.contains_key(&n.to_lowercase())))
+        };
+
+        let mut target = entry.name.clone();
+        let mut replace: Option<Entry> = None;
+        let mut relay = self.no_native;
+        if same_folder {
+            // A copy next to the original gets a new name.
+            target = unique(self)?;
+        } else if let Some(e) = existing {
+            match (e.is_dir, entry.is_dir, self.opts.conflict) {
+                (true, true, Conflict::KeepBoth) | (false, false, Conflict::KeepBoth) => target = unique(self)?,
+                // Merge into the folder that is already there, file by file.
+                (true, true, _) => relay = true,
+                (true, false, _) => return Ok(Outcome::Failed("a folder with this name is in the way".into())),
+                (false, true, _) => return Ok(Outcome::Failed("a file with this name is in the way".into())),
+                (false, false, Conflict::Skip) => return Ok(Outcome::Skipped("already in that folder".into())),
+                (false, false, Conflict::SkipSameSize) if e.size == entry.size => {
+                    // Without comparing contents, a move keeps the original.
+                    let why = if moving { "a file of the same name and size is there; original kept" } else { "already in that folder (same size)" };
+                    return Ok(Outcome::Skipped(why.into()));
+                }
+                (false, false, _) => replace = Some(e),
+            }
+        }
+
+        if !relay {
+            let before = if entry.is_dir { Some(tree_size(dev, &entry.id)?) } else { None };
+            // A file being replaced steps aside first, so a failure never costs it.
+            let aside = match &replace {
+                Some(old) => {
+                    let name = format!("{}.droidhaul-old", old.name);
+                    let id = dev.rename(old, &name).context("could not move the existing file aside")?;
+                    Some(Entry { id, name, ..old.clone() })
+                }
+                None => None,
+            };
+            let put_back = |aside: &Option<Entry>| {
+                if let (Some(a), Some(old)) = (aside, &replace) {
+                    let _ = dev.rename(a, &old.name);
+                }
+            };
+            let done = if moving { dev.move_within(&entry, &dest_id, &target) } else { dev.copy_within(&entry, &dest_id, &target) };
+            match done {
+                Ok(true) => {
+                    self.nodes[0].listing = None;
+                    let landed = self.listing(dev, 0)?.get(&target.to_lowercase()).cloned();
+                    let (ok, bytes) = match (&landed, before) {
+                        (Some(l), Some(want)) if l.is_dir => {
+                            let got = tree_size(dev, &l.id)?;
+                            (got == want, want.1)
+                        }
+                        (Some(l), None) => (!l.is_dir && l.size == entry.size, entry.size),
+                        _ => (false, 0),
+                    };
+                    if !ok {
+                        if !moving && let Some(l) = &landed {
+                            // Remove the bad copy; the original is untouched.
+                            let _ = dev.delete(l);
+                        }
+                        put_back(&aside);
+                        let what = if landed.is_none() { "it isn't in the destination folder" } else { "the result doesn't match the original" };
+                        return Ok(Outcome::Failed(format!("the device reported success, but {what}")));
+                    }
+                    if let Some(a) = &aside {
+                        let _ = dev.delete(a);
+                    }
+                    let counted = if entry.is_dir { 0 } else { bytes };
+                    self.update(|s| {
+                        s.total_bytes += bytes - counted;
+                        s.processed_bytes += bytes;
+                        s.copied_bytes += bytes;
+                    });
+                    return Ok(Outcome::Copied);
+                }
+                Ok(false) => {
+                    put_back(&aside);
+                    self.no_native = true;
+                }
+                Err(e) if dev.is_disconnect(&e) => return Err(e),
+                Err(_) => put_back(&aside),
+            }
+        }
+
+        // Relay through the PC: this item's place in the totals goes to its files.
+        let shown = self.items[index].shown.clone();
+        if entry.is_dir {
+            self.nodes.push(Node { parent: Some(0), name: target, id: None, listing: None, failed: None });
+            let node = self.nodes.len() - 1;
+            self.update(|s| s.total_files -= 1);
+            self.items.push(Item { kind: Kind::RelayDir { item, node }, shown, size: 0 });
+        } else {
+            let size = entry.size;
+            self.update(|s| {
+                s.total_files -= 1;
+                s.total_bytes -= size;
+            });
+            self.add_relay_file(item, 0, &target, shown);
+        }
+        Ok(Outcome::Folder)
+    }
+
+    /// Make the copy of a relayed device folder and queue what is in it.
+    fn relay_dir(&mut self, dev: &dyn Backend, _index: usize, item: RemoteItem, node: usize) -> Result<Outcome> {
+        if let Outcome::Failed(reason) = self.make_remote_dir(dev, node)? {
+            return Ok(Outcome::Failed(reason));
+        }
+        let entry = if self.ids_stale {
+            self.fresh_entry(dev, &item)?.ok_or_else(|| anyhow!("the folder is no longer on the device"))?
+        } else {
+            item.entry.clone()
+        };
+        let shown = self.items[_index].shown.clone();
+        for child in dev.list(&entry.id)? {
+            let mut path = item.path.clone();
+            path.push(child.name.clone());
+            let child_shown = format!("{shown}/{}", child.name);
+            let name = child.name.clone();
+            let child_item = RemoteItem { entry: child, path };
+            if child_item.entry.is_dir {
+                self.nodes.push(Node { parent: Some(node), name, id: None, listing: None, failed: None });
+                let n = self.nodes.len() - 1;
+                self.items.push(Item { kind: Kind::RelayDir { item: child_item, node: n }, shown: child_shown, size: 0 });
+            } else {
+                self.add_relay_file(child_item, node, &name, child_shown);
+            }
+        }
+        Ok(Outcome::Folder)
+    }
+
+    /// Queue a device file to go through the PC: into the temporary folder, then up into
+    /// `node` as `name`. Its bytes count twice, once per leg.
+    fn add_relay_file(&mut self, item: RemoteItem, node: usize, name: &str, shown: String) {
+        let tmp = self.relay_root().join(self.relay_count.to_string()).join(local_name(name));
+        self.relay_count += 1;
+        self.relay_src.insert(tmp.clone(), item.clone());
+        let size = item.entry.size;
+        self.items.push(Item { kind: Kind::Fetch { item, dest: tmp.clone() }, shown: shown.clone(), size });
+        self.items.push(Item { kind: Kind::Upload { src: tmp, node, redo: None }, shown, size });
+        self.update(|s| {
+            s.total_files += 1;
+            s.total_bytes += 2 * size;
+        });
+    }
+
+    fn relay_root(&self) -> PathBuf {
+        std::env::temp_dir().join("droidhaul-relay").join(format!("{}-{}", std::process::id(), self.id))
+    }
+
+    // -----------------------------------------------------------------------
+    // Removing originals after a move
+
+    /// Originals of every confirmed copy, then the source folders (deepest first), which
+    /// go only if nothing is left in them.
+    fn plan_cleanup(&self) -> VecDeque<Cleanup> {
+        let mut files = Vec::new();
+        let mut dirs: Vec<(usize, Cleanup)> = Vec::new();
+        let mut seen = HashSet::new();
+        for (i, item) in self.items.iter().enumerate() {
+            match &item.kind {
+                Kind::Upload { src, .. } if self.confirmed.contains(&i) && seen.insert(src.clone()) => {
+                    match self.relay_src.get(src) {
+                        Some(r) => files.push(Cleanup::DeviceFile(r.clone(), item.shown.clone())),
+                        None => files.push(Cleanup::LocalFile(src.clone(), item.shown.clone())),
+                    }
+                }
+                Kind::Download { item: r, .. } | Kind::Within { item: r } if self.confirmed.contains(&i) => {
+                    files.push(Cleanup::DeviceFile(r.clone(), item.shown.clone()));
+                }
+                Kind::MakeRemoteDir { src: Some(p), .. } => dirs.push((p.components().count(), Cleanup::LocalDir(p.clone()))),
+                Kind::MakeLocalDir { src: Some(r), .. } | Kind::RelayDir { item: r, .. } => {
+                    dirs.push((r.path.len(), Cleanup::DeviceDir(r.clone())));
+                }
+                _ => {}
+            }
+        }
+        dirs.sort_by_key(|d| std::cmp::Reverse(d.0));
+        files.into_iter().chain(dirs.into_iter().map(|(_, c)| c)).collect()
+    }
+
+    fn clean(&mut self, dev: &dyn Backend, c: Cleanup) -> Result<()> {
+        self.update(|s| {
+            s.phase = Phase::Copying;
+            s.current = "Removing the originals...".into();
+            s.current_size = 0;
+        });
+        let kept = |job: &Job, shown: &str, why: String| {
+            job.update(|s| {
+                s.kept_originals += 1;
+                s.problems.push(Problem { path: shown.to_string(), message: format!("copied, but the original stayed: {why}"), failed: false });
+            });
+        };
+        match c {
+            Cleanup::LocalFile(path, shown) => {
+                if let Err(e) = fs::remove_file(&path)
+                    && e.kind() != io::ErrorKind::NotFound {
+                        kept(self, &shown, e.to_string());
+                    }
+            }
+            // Only once empty: anything still inside wasn't moved.
+            Cleanup::LocalDir(path) => {
+                let _ = fs::remove_dir(&path);
+            }
+            Cleanup::DeviceFile(item, shown) => match self.fresh_entry(dev, &item) {
+                Ok(Some(e)) => {
+                    if let Err(err) = dev.delete(&e) {
+                        if dev.is_disconnect(&err) {
+                            return Err(err);
+                        }
+                        kept(self, &shown, format!("{err:#}"));
+                    }
+                }
+                Ok(None) => {}
+                Err(err) if dev.is_disconnect(&err) => return Err(err),
+                Err(err) => kept(self, &shown, format!("{err:#}")),
+            },
+            Cleanup::DeviceDir(item) => {
+                if let Some(e) = self.fresh_entry(dev, &item)?
+                    && dev.list(&e.id)?.is_empty() {
+                        dev.delete(&e)?;
+                    }
+            }
+        }
+        Ok(())
+    }
+
     /// The device item as it is now: re-found by path after a reconnect.
     fn fresh_entry(&self, dev: &dyn Backend, item: &RemoteItem) -> Result<Option<Entry>> {
         match dev.stat(&item.entry.id) {
@@ -849,8 +1232,7 @@ impl Job {
         // Lost after a reconnect: look it up again by name.
         let id = match self.nodes[node].parent {
             None => {
-                let Spec::Upload { dest, .. } = &self.spec else { unreachable!() };
-                let path = dest.path.clone();
+                let path = self.spec.remote_dest().map(|d| d.path.clone()).unwrap_or_default();
                 find_by_path(dev, &path)?.ok_or_else(|| anyhow!("the destination folder is gone"))?.id
             }
             Some(parent) => {
@@ -929,7 +1311,17 @@ impl Job {
                 }
                 (Conflict::Skip, false) => return Ok(Outcome::Skipped("already on the device".into())),
                 (Conflict::SkipSameSize, false) if e.size == size => {
-                    return Ok(Outcome::Skipped("already on the device (same size)".into()));
+                    if !self.opts.remove_source {
+                        return Ok(Outcome::Same("already on the device (same size)".into()));
+                    }
+                    // A move deletes the original, so a matching size isn't enough.
+                    let mut cmp = Compare::new(File::open(src)?);
+                    let read = dev.download(&e, &mut cmp, &mut |_| !self.control.cancelled());
+                    return match read.and_then(|n| cmp.finish(n)) {
+                        Ok(()) => Ok(Outcome::Same("already on the device".into())),
+                        Err(err) if is_cancel(&err) || dev.is_disconnect(&err) => Err(err),
+                        Err(_) => Ok(Outcome::Skipped("a different file of the same name and size is on the device; original kept".into())),
+                    };
                 }
                 _ => replace = Some(e),
             }
@@ -1117,6 +1509,7 @@ impl Job {
             }
             let shown = self.items[self.next].shown.clone();
             self.record(&shown, entry.size, Outcome::Copied);
+            self.confirmed.insert(self.next);
             self.next += 1;
             handled += 1;
         }
@@ -1138,7 +1531,10 @@ impl Job {
         self.nodes[node].listing = Some(present.clone());
         for (name, size, index) in self.landed.remove(&node).unwrap_or_default() {
             let problem = match present.get(&name.to_lowercase()) {
-                Some(e) if !e.is_dir && e.size == size => continue,
+                Some(e) if !e.is_dir && e.size == size => {
+                    self.confirmed.insert(index);
+                    continue;
+                }
                 Some(e) if !e.is_dir => format!("the device has {} of {size} bytes", e.size),
                 _ => "missing on the device after copying".to_string(),
             };
@@ -1191,7 +1587,17 @@ impl Job {
                 (_, true) => return Ok(Outcome::Failed("a folder with this name is in the way".into())),
                 (Conflict::Skip, false) => return Ok(Outcome::Skipped("already on this PC".into())),
                 (Conflict::SkipSameSize, false) if meta.len() == size => {
-                    return Ok(Outcome::Skipped("already on this PC (same size)".into()));
+                    if !self.opts.remove_source {
+                        return Ok(Outcome::Same("already on this PC (same size)".into()));
+                    }
+                    // A move deletes the original, so a matching size isn't enough.
+                    let mut cmp = Compare::new(File::open(&dest)?);
+                    let read = dev.download(&item.entry, &mut cmp, &mut |_| !self.control.cancelled());
+                    return match read.and_then(|n| cmp.finish(n)) {
+                        Ok(()) => Ok(Outcome::Same("already on this PC".into())),
+                        Err(e) if is_cancel(&e) || dev.is_disconnect(&e) => Err(e),
+                        Err(_) => Ok(Outcome::Skipped("a different file of the same name and size is on this PC; original kept".into())),
+                    };
                 }
                 _ => {}
             }
@@ -1308,6 +1714,28 @@ fn is_out_of_space(message: &str) -> bool {
         || m.contains("0x80070070")
         || m.contains("storage is full")
         || m.contains("not enough space on the disk")
+}
+
+/// Same device path: names compared ignoring case, as devices do.
+fn same_names(a: &[String], b: &[String]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.eq_ignore_ascii_case(y))
+}
+
+/// Number of files and bytes in a device folder and everything in it.
+fn tree_size(dev: &dyn Backend, id: &str) -> Result<(u64, u64)> {
+    let (mut files, mut bytes) = (0, 0);
+    let mut todo = vec![id.to_string()];
+    while let Some(dir) = todo.pop() {
+        for e in dev.list(&dir)? {
+            if e.is_dir {
+                todo.push(e.id);
+            } else {
+                files += 1;
+                bytes += e.size;
+            }
+        }
+    }
+    Ok((files, bytes))
 }
 
 /// Free bytes on the PC volume holding `path`.

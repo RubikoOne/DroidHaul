@@ -52,6 +52,12 @@ pub mod icon {
     pub const WARNING: &str = "\u{E4E0}";
     pub const X: &str = "\u{E4F6}";
     pub const X_CIRCLE: &str = "\u{E4F8}";
+    pub const ARROW_LINE_UP: &str = "\u{E066}";
+    pub const ARROWS_LEFT_RIGHT: &str = "\u{E0A0}";
+    pub const PAUSE_CIRCLE: &str = "\u{E3A0}";
+    pub const PLAY_CIRCLE: &str = "\u{E3D2}";
+    pub const SCISSORS: &str = "\u{EAE0}";
+    pub const STOP_CIRCLE: &str = "\u{E46E}";
     pub const ARROW_SQUARE_OUT: &str = "\u{E5DE}";
 }
 

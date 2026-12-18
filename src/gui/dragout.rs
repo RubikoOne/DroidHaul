@@ -29,10 +29,13 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{
-    CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DoDragDrop, IDropSource, IDropSource_Impl, OleFlushClipboard, OleSetClipboard, ReleaseStgMedium,
+    CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE, DoDragDrop, IDropSource, IDropSource_Impl, OleFlushClipboard, OleSetClipboard, ReleaseStgMedium,
 };
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
-use windows::Win32::UI::Shell::{CFSTR_PREFERREDDROPEFFECT, IDataObjectAsyncCapability, IDataObjectAsyncCapability_Impl, SHCreateStdEnumFmtEtc};
+use windows::Win32::UI::Shell::{
+    CFSTR_PASTESUCCEEDED, CFSTR_PERFORMEDDROPEFFECT, CFSTR_PREFERREDDROPEFFECT, IDataObjectAsyncCapability, IDataObjectAsyncCapability_Impl,
+    SHCreateStdEnumFmtEtc,
+};
 use windows::core::{BOOL, HRESULT, Interface, Ref, implement, w};
 
 /// Shared between the drag, the data object and the app.
@@ -44,6 +47,8 @@ pub struct OutState {
     pub async_started: AtomicBool,
     /// The target finished its async copy (EndOperation).
     pub async_done: AtomicBool,
+    /// The target reported moving the files (a paste of a cut), so the originals can go.
+    pub moved: AtomicBool,
 }
 
 /// Private format marking our own drags, so our window doesn't accept them back.
@@ -70,9 +75,12 @@ pub fn run(files: Vec<PathBuf>, snap: Arc<Mutex<Snapshot>>) -> anyhow::Result<(D
 
 /// Put files that already exist on the clipboard, the way Explorer's Copy does. The data is
 /// handed over at once, so it stays on the clipboard after DroidHaul closes.
-pub fn copy_existing(files: Vec<PathBuf>) -> anyhow::Result<()> {
+///
+/// With `cut`, the files are offered as a move, as Explorer's Cut does: whoever pastes them
+/// moves them.
+pub fn copy_existing(files: Vec<PathBuf>, cut: bool) -> anyhow::Result<()> {
     let done = Arc::new(Mutex::new(Snapshot { phase: Phase::Done, ..Default::default() }));
-    let data = make_data_object(files, done, Arc::new(OutState::default()), Some(Clip { on_demand: None }))?;
+    let data = make_data_object(files, done, Arc::new(OutState::default()), Some(Clip { on_demand: None, cut }))?;
     unsafe {
         OleSetClipboard(&data)?;
         OleFlushClipboard()?;
@@ -83,10 +91,15 @@ pub fn copy_existing(files: Vec<PathBuf>) -> anyhow::Result<()> {
 /// Put device files on the clipboard. `files` are placeholders in a staging folder that the
 /// copy job behind `snap` fills; the job waits, paused under `control`, until something
 /// pastes. Returns the data object (to check whether the clipboard still holds it) and the
-/// shared state (to know when an asynchronous paste is over).
-pub fn copy_staged(files: Vec<PathBuf>, snap: Arc<Mutex<Snapshot>>, control: Arc<Control>) -> anyhow::Result<(IDataObject, Arc<OutState>)> {
+/// shared state (to know when an asynchronous paste is over, and whether a cut was moved).
+pub fn copy_staged(
+    files: Vec<PathBuf>,
+    snap: Arc<Mutex<Snapshot>>,
+    control: Arc<Control>,
+    cut: bool,
+) -> anyhow::Result<(IDataObject, Arc<OutState>)> {
     let state = Arc::new(OutState::default());
-    let data = make_data_object(files, snap, state.clone(), Some(Clip { on_demand: Some(control) }))?;
+    let data = make_data_object(files, snap, state.clone(), Some(Clip { on_demand: Some(control), cut }))?;
     unsafe { OleSetClipboard(&data)? };
     Ok((data, state))
 }
@@ -169,6 +182,16 @@ struct OutData {
 struct Clip {
     /// The staging copy waits, paused, until something asks for the files.
     on_demand: Option<Arc<Control>>,
+    /// Cut rather than copied: offered as a move.
+    cut: bool,
+}
+
+/// Formats a paste target sets on the data object to say what it did.
+fn paste_succeeded_format() -> u16 {
+    unsafe { RegisterClipboardFormatW(CFSTR_PASTESUCCEEDED) as u16 }
+}
+fn performed_effect_format() -> u16 {
+    unsafe { RegisterClipboardFormatW(CFSTR_PERFORMEDDROPEFFECT) as u16 }
 }
 
 fn hglobal(bytes: &[u8]) -> windows::core::Result<STGMEDIUM> {
@@ -242,7 +265,8 @@ impl IDataObject_Impl for OutData_Impl {
             return hglobal(&dropfiles(&self.files));
         }
         if fe.cfFormat == preferred_effect_format() {
-            return hglobal(&DROPEFFECT_COPY.0.to_le_bytes());
+            let effect = if self.clip.as_ref().is_some_and(|c| c.cut) { DROPEFFECT_MOVE } else { DROPEFFECT_COPY };
+            return hglobal(&effect.0.to_le_bytes());
         }
         if fe.cfFormat == self_format() {
             return hglobal(&1u32.to_le_bytes());
@@ -283,6 +307,13 @@ impl IDataObject_Impl for OutData_Impl {
             let p = GlobalLock(h) as *const u8;
             let bytes = if p.is_null() { Vec::new() } else { std::slice::from_raw_parts(p, size).to_vec() };
             let _ = GlobalUnlock(h);
+            // A target that moved the files of a cut says so in one of these.
+            if (fe.cfFormat == paste_succeeded_format() || fe.cfFormat == performed_effect_format())
+                && bytes.len() >= 4
+                && u32::from_le_bytes(bytes[..4].try_into().unwrap()) & DROPEFFECT_MOVE.0 != 0
+            {
+                self.state.moved.store(true, Ordering::SeqCst);
+            }
             let mut extra = self.extra.lock().unwrap();
             extra.retain(|(c, _)| *c != fe.cfFormat);
             extra.push((fe.cfFormat, bytes));
@@ -337,7 +368,10 @@ impl IDataObjectAsyncCapability_Impl for OutData_Impl {
         Ok(self.state.async_started.load(Ordering::SeqCst).into())
     }
 
-    fn EndOperation(&self, _hr: HRESULT, _ctx: Ref<IBindCtx>, _effects: u32) -> windows::core::Result<()> {
+    fn EndOperation(&self, hr: HRESULT, _ctx: Ref<IBindCtx>, effects: u32) -> windows::core::Result<()> {
+        if hr.is_ok() && effects & DROPEFFECT_MOVE.0 != 0 && self.clip.as_ref().is_some_and(|c| c.cut) {
+            self.state.moved.store(true, Ordering::SeqCst);
+        }
         self.state.async_done.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -384,6 +418,49 @@ pub fn simulate_target(files: Vec<PathBuf>, snap: Arc<Mutex<Snapshot>>, dest: Pa
     let result = worker.join().map_err(|_| anyhow::anyhow!("simulated target panicked"))?;
     anyhow::ensure!(state.async_done.load(Ordering::SeqCst), "EndOperation was not seen");
     result
+}
+
+/// Testing aid: paste `data` (a clipboard data object of ours) the way Explorer pastes a
+/// cut: StartOperation, read the files, move them into `dest`, report the move, then
+/// EndOperation.
+pub fn simulate_cut_paste(data: &IDataObject, dest: PathBuf) -> anyhow::Result<Vec<PathBuf>> {
+    let stream = unsafe { CoMarshalInterThreadInterfaceInStream(&IDataObject::IID, data)? };
+    let raw = stream.into_raw() as usize;
+    let worker = std::thread::spawn(move || -> anyhow::Result<Vec<PathBuf>> {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+            let stream = IStream::from_raw(raw as *mut _);
+            let data: IDataObject = CoGetInterfaceAndReleaseStream(&stream)?;
+            std::mem::forget(stream);
+            let async_cap: IDataObjectAsyncCapability = data.cast()?;
+            async_cap.StartOperation(None)?;
+            let fe = FORMATETC { cfFormat: CF_HDROP.0, ptd: std::ptr::null_mut(), dwAspect: 1, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
+            let mut medium = data.GetData(&fe)?;
+            let hdrop = windows::Win32::UI::Shell::HDROP(medium.u.hGlobal.0);
+            let n = windows::Win32::UI::Shell::DragQueryFileW(hdrop, u32::MAX, None);
+            let mut out = Vec::new();
+            for i in 0..n {
+                let len = windows::Win32::UI::Shell::DragQueryFileW(hdrop, i, None) as usize;
+                let mut buf = vec![0u16; len + 1];
+                windows::Win32::UI::Shell::DragQueryFileW(hdrop, i, Some(&mut buf));
+                out.push(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
+            }
+            ReleaseStgMedium(&mut medium);
+            let mut moved = Vec::new();
+            for src in &out {
+                let target = dest.join(src.file_name().unwrap());
+                copy_tree(src, &target)?;
+                if src.is_dir() { std::fs::remove_dir_all(src)? } else { std::fs::remove_file(src)? }
+                moved.push(target);
+            }
+            let fe = FORMATETC { cfFormat: paste_succeeded_format(), ptd: std::ptr::null_mut(), dwAspect: 1, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
+            let medium = hglobal(&DROPEFFECT_MOVE.0.to_le_bytes())?;
+            data.SetData(&fe, &medium, true)?;
+            async_cap.EndOperation(S_OK, None, DROPEFFECT_MOVE.0)?;
+            Ok(moved)
+        }
+    });
+    worker.join().map_err(|_| anyhow::anyhow!("simulated paste panicked"))?
 }
 
 fn copy_tree(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {

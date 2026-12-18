@@ -560,43 +560,26 @@ impl Backend for MtpDevice {
             bail!("refusing to delete the device root");
         }
         unsafe {
-            let ids: IPortableDevicePropVariantCollection =
-                CoCreateInstance(&PortableDevicePropVariantCollection, None, CLSCTX_INPROC_SERVER)?;
-            // The string must come from the COM allocator and be released with
-            // PropVariantClear; pointing at a Rust buffer here corrupted the heap.
-            let wide: Vec<u16> = entry.id.encode_utf16().chain(Some(0)).collect();
-            let mem = CoTaskMemAlloc(wide.len() * 2) as *mut u16;
-            if mem.is_null() {
-                bail!("out of memory");
-            }
-            std::ptr::copy_nonoverlapping(wide.as_ptr(), mem, wide.len());
-            let mut pv = PROPVARIANT::default();
-            {
-                let inner = &mut *pv.Anonymous.Anonymous;
-                inner.vt = VT_LPWSTR;
-                inner.Anonymous.pwszVal = PWSTR(mem);
-            }
-            let added = ids.Add(&pv);
-            let _ = PropVariantClear(&mut pv);
-            added?;
-
+            let ids = id_collection(&entry.id)?;
             let option =
                 if entry.is_dir { PORTABLE_DEVICE_DELETE_WITH_RECURSION } else { PORTABLE_DEVICE_DELETE_NO_RECURSION };
             let mut results: Option<IPortableDevicePropVariantCollection> = None;
             self.content.Delete(option.0 as u32, &ids, &mut results)?;
 
             // Delete reports per-object failures only through the results collection.
-            if let Some(results) = results {
-                let r = PROPVARIANT::default();
-                if results.GetAt(0, &r).is_ok() {
-                    let inner = &r.Anonymous.Anonymous;
-                    if inner.vt == VT_ERROR && inner.Anonymous.scode < 0 {
-                        bail!("device refused to delete it (error {:#010x})", inner.Anonymous.scode);
-                    }
-                }
+            if let Some(code) = first_error(results) {
+                bail!("device refused to delete it (error {code:#010x})");
             }
             Ok(())
         }
+    }
+
+    fn move_within(&self, entry: &Entry, dest_id: &str, name: &str) -> Result<bool> {
+        self.copy_or_move(entry, dest_id, name, true)
+    }
+
+    fn copy_within(&self, entry: &Entry, dest_id: &str, name: &str) -> Result<bool> {
+        self.copy_or_move(entry, dest_id, name, false)
     }
 
     fn rename(&self, entry: &Entry, new_name: &str) -> Result<String> {
@@ -616,6 +599,84 @@ impl Backend for MtpDevice {
 
     fn is_disconnect(&self, err: &anyhow::Error) -> bool {
         is_disconnect_error(err)
+    }
+}
+
+impl MtpDevice {
+    /// MTP's MoveObject / CopyObject through WPD. They keep the name, so a new name means
+    /// the caller has to copy through the PC.
+    fn copy_or_move(&self, entry: &Entry, dest_id: &str, name: &str, moving: bool) -> Result<bool> {
+        if name != entry.name || entry.id == ROOT_ID {
+            return Ok(false);
+        }
+        unsafe {
+            let ids = id_collection(&entry.id)?;
+            let mut results: Option<IPortableDevicePropVariantCollection> = None;
+            let dest = HSTRING::from(dest_id);
+            let done = if moving {
+                self.content.Move(&ids, PCWSTR(dest.as_ptr()), &mut results)
+            } else {
+                self.content.Copy(&ids, PCWSTR(dest.as_ptr()), &mut results)
+            };
+            let code = match done {
+                Ok(()) => first_error(results),
+                Err(e) => Some(e.code().0),
+            };
+            match code {
+                None => Ok(true),
+                Some(c) if unsupported(c) => Ok(false),
+                Some(c) => {
+                    let err = anyhow::Error::from(windows::core::Error::from_hresult(HRESULT(c)));
+                    Err(err.context(if moving { "the device refused to move it" } else { "the device refused to copy it" }))
+                }
+            }
+        }
+    }
+}
+
+/// "The device doesn't do that" rather than "that failed".
+fn unsupported(code: i32) -> bool {
+    const CODES: [u32; 3] = [
+        0x8000_4001, // E_NOTIMPL
+        0x8007_0032, // ERROR_NOT_SUPPORTED
+        0x8007_0001, // ERROR_INVALID_FUNCTION
+    ];
+    CODES.contains(&(code as u32))
+}
+
+/// A collection holding one object ID, as WPD's bulk calls take them.
+unsafe fn id_collection(id: &str) -> Result<IPortableDevicePropVariantCollection> {
+    unsafe {
+        let ids: IPortableDevicePropVariantCollection = CoCreateInstance(&PortableDevicePropVariantCollection, None, CLSCTX_INPROC_SERVER)?;
+        // The string must come from the COM allocator and be released with
+        // PropVariantClear; pointing at a Rust buffer here corrupted the heap.
+        let wide: Vec<u16> = id.encode_utf16().chain(Some(0)).collect();
+        let mem = CoTaskMemAlloc(wide.len() * 2) as *mut u16;
+        if mem.is_null() {
+            bail!("out of memory");
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), mem, wide.len());
+        let mut pv = PROPVARIANT::default();
+        {
+            let inner = &mut *pv.Anonymous.Anonymous;
+            inner.vt = VT_LPWSTR;
+            inner.Anonymous.pwszVal = PWSTR(mem);
+        }
+        let added = ids.Add(&pv);
+        let _ = PropVariantClear(&mut pv);
+        added?;
+        Ok(ids)
+    }
+}
+
+/// WPD reports per-object failures of bulk calls only in their results collection.
+unsafe fn first_error(results: Option<IPortableDevicePropVariantCollection>) -> Option<i32> {
+    let results = results?;
+    let r = PROPVARIANT::default();
+    unsafe {
+        results.GetAt(0, &r).ok()?;
+        let inner = &r.Anonymous.Anonymous;
+        (inner.vt == VT_ERROR && inner.Anonymous.scode < 0).then_some(inner.Anonymous.scode)
     }
 }
 

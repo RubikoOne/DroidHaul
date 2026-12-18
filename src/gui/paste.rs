@@ -11,10 +11,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use eframe::egui;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
-use windows::Win32::System::Ole::{CF_HDROP, OleGetClipboard};
+use windows::Win32::System::Com::{FORMATETC, TYMED_HGLOBAL};
+use windows::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW};
+use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+use windows::Win32::System::Ole::{CF_HDROP, DROPEFFECT_MOVE, OleGetClipboard, OleSetClipboard, ReleaseStgMedium};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_INSERT, VK_MENU, VK_SHIFT, VK_V};
-use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows::Win32::UI::Shell::{CFSTR_PREFERREDDROPEFFECT, DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN;
 
 use crate::dnd;
@@ -77,4 +79,28 @@ pub fn read() -> anyhow::Result<Option<(Vec<PathBuf>, Option<PathBuf>)>> {
         return Ok(None);
     }
     Ok(Some((paths, temp)))
+}
+
+/// Whether the files on the clipboard were cut rather than copied: Explorer (and DroidHaul)
+/// mark a cut with a preferred drop effect of "move".
+pub fn is_cut() -> bool {
+    unsafe {
+        let Ok(data) = OleGetClipboard() else { return false };
+        let format = RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT) as u16;
+        let fe = FORMATETC { cfFormat: format, ptd: std::ptr::null_mut(), dwAspect: 1, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
+        let Ok(mut medium) = data.GetData(&fe) else { return false };
+        let h = medium.u.hGlobal;
+        let p = GlobalLock(h) as *const u32;
+        let effect = if p.is_null() { 0 } else { p.read_unaligned() };
+        let _ = GlobalUnlock(h);
+        ReleaseStgMedium(&mut medium);
+        effect & DROPEFFECT_MOVE.0 != 0
+    }
+}
+
+/// Empty the clipboard, as Explorer does once cut files have been pasted.
+pub fn clear() {
+    unsafe {
+        let _ = OleSetClipboard(None);
+    }
 }

@@ -235,6 +235,32 @@ impl Backend for DemoDevice {
         Ok(entry.id.clone())
     }
 
+    fn move_within(&self, entry: &Entry, dest_id: &str, name: &str) -> Result<bool> {
+        let mut t = tree().lock().unwrap();
+        if t.child(dest_id, name).is_some() {
+            bail!("'{name}' already exists");
+        }
+        let node = t.nodes.get_mut(&entry.id).ok_or_else(|| anyhow!("not found"))?;
+        node.parent = dest_id.into();
+        node.name = name.into();
+        Ok(true)
+    }
+
+    fn copy_within(&self, entry: &Entry, dest_id: &str, name: &str) -> Result<bool> {
+        let mut t = tree().lock().unwrap();
+        if t.child(dest_id, name).is_some() {
+            bail!("'{name}' already exists");
+        }
+        let mut todo = vec![(entry.id.clone(), dest_id.to_string(), Some(name.to_string()))];
+        while let Some((id, parent, rename)) = todo.pop() {
+            let node = t.nodes.get(&id).cloned().ok_or_else(|| anyhow!("not found"))?;
+            let copy = t.add(&parent, rename.as_deref().unwrap_or(&node.name), node.is_dir, node.size, node.modified);
+            let children: Vec<String> = t.nodes.iter().filter(|(_, n)| n.parent == id).map(|(c, _)| c.clone()).collect();
+            todo.extend(children.into_iter().map(|c| (c, copy.clone(), None)));
+        }
+        Ok(true)
+    }
+
     fn is_disconnect(&self, _err: &anyhow::Error) -> bool {
         false
     }

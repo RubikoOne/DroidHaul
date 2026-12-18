@@ -79,6 +79,18 @@ pub trait Backend {
     /// Rename in place. Returns the (possibly changed) ID.
     fn rename(&self, entry: &Entry, new_name: &str) -> Result<String>;
 
+    /// Move a file or folder into folder `dest_id`, naming it `name` there, without the
+    /// data leaving the device. `Ok(false)` when the device can't do that by itself.
+    fn move_within(&self, _entry: &Entry, _dest_id: &str, _name: &str) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Copy a file or folder into folder `dest_id` as `name`, on the device itself.
+    /// `Ok(false)` when the device can't.
+    fn copy_within(&self, _entry: &Entry, _dest_id: &str, _name: &str) -> Result<bool> {
+        Ok(false)
+    }
+
     /// True when `err` means the connection is gone rather than this one item failing.
     fn is_disconnect(&self, err: &anyhow::Error) -> bool;
 

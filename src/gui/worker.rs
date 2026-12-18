@@ -91,6 +91,8 @@ pub enum Cmd {
     Measure { key: String, id: String },
     /// Forget measurements still in progress (the folder on screen changed).
     CancelMeasures,
+    /// Put this job at the head of the queue; it starts between the files of the running one.
+    Prioritize(u64),
     /// A transfer job; `true` puts it ahead of the queue (it then runs between the
     /// files of whatever job was running).
     Job(Box<Job>, bool),
@@ -225,6 +227,13 @@ fn run(session: u64, target: Target, main: bool, rx: Receiver<Cmd>, tx: Sender<M
                 }
                 Cmd::CancelMeasures => {
                     measures.clear();
+                    continue;
+                }
+                Cmd::Prioritize(id) => {
+                    if let Some(pos) = jobs.iter().position(|j| j.id == id)
+                        && let Some(job) = jobs.remove(pos) {
+                            jobs.push_front(job);
+                        }
                     continue;
                 }
                 other => other,
@@ -395,7 +404,7 @@ fn handle(dev: &dyn Backend, cmd: Cmd, session: u64, send: &dyn Fn(Msg)) -> bool
             let result = dev.rename(&entry, &name).map(|_| format!("Renamed to {name}")).map_err(|e| check(&e));
             send(Msg::OpDone { session, result });
         }
-        Cmd::Job(..) | Cmd::Measure { .. } | Cmd::CancelMeasures => unreachable!(),
+        Cmd::Job(..) | Cmd::Measure { .. } | Cmd::CancelMeasures | Cmd::Prioritize(_) => unreachable!(),
     }
     lost
 }
@@ -406,7 +415,7 @@ fn refuse(cmd: Cmd, session: u64, send: &dyn Fn(Msg)) {
         Cmd::List { req, .. } => send(Msg::Listing { session, req, result: Err(gone) }),
         Cmd::Space { storage_id } => send(Msg::Space { session, storage_id, value: None }),
         Cmd::Mkdir { .. } | Cmd::Rename { .. } => send(Msg::OpDone { session, result: Err(gone) }),
-        Cmd::Job(..) | Cmd::Measure { .. } | Cmd::CancelMeasures => unreachable!(),
+        Cmd::Job(..) | Cmd::Measure { .. } | Cmd::CancelMeasures | Cmd::Prioritize(_) => unreachable!(),
     }
 }
 
