@@ -16,9 +16,11 @@ pub mod icon {
     pub const CARET_DOWN: &str = "\u{E136}";
     pub const CARET_RIGHT: &str = "\u{E13A}";
     pub const CARET_UP: &str = "\u{E13C}";
+    pub const CHART_PIE: &str = "\u{E158}";
     pub const CHECK: &str = "\u{E182}";
     pub const CHECK_CIRCLE: &str = "\u{E184}";
     pub const CLIPBOARD: &str = "\u{E196}";
+    pub const COPY: &str = "\u{E1CA}";
     pub const DESKTOP: &str = "\u{E560}";
     pub const DEVICE_MOBILE: &str = "\u{E1E0}";
     pub const DEVICE_TABLET: &str = "\u{E1E6}";
@@ -42,6 +44,8 @@ pub mod icon {
     pub const PAUSE: &str = "\u{E39E}";
     pub const PENCIL: &str = "\u{E3B4}";
     pub const PLAY: &str = "\u{E3D0}";
+    pub const PUSH_PIN: &str = "\u{E3E2}";
+    pub const PUSH_PIN_SLASH: &str = "\u{E3E4}";
     pub const PLUGS: &str = "\u{EB56}";
     pub const TRASH: &str = "\u{E4A6}";
     pub const USB: &str = "\u{E956}";

@@ -1,7 +1,7 @@
 //! One file browser pane, used for both the PC and the device: a path bar, a sortable list
 //! with checkboxes, and a footer with the selection summary and actions.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime};
 
@@ -11,6 +11,7 @@ use eframe::egui::{
 use droidhaul::backend::Entry;
 
 use crate::theme::{self, BODY, Pal, SMALL, clipped_text, font, icon, icon_button, paint_checkbox, semibold};
+use crate::worker::FolderSize;
 
 pub const ROW_H: f32 = 30.0;
 const HEADER_H: f32 = 44.0;
@@ -96,6 +97,27 @@ pub enum Action {
     Paste(Option<Row>),
     Focus,
     TypedPath(String),
+    /// Put rows on the Windows clipboard (Ctrl+C).
+    ClipCopy(Vec<Row>),
+    /// Add up the size of the folders among these rows.
+    MeasureSize(Vec<Row>),
+    /// Pin the open folder, or unpin it.
+    PinHere,
+    UnpinHere,
+    /// Pin a folder row.
+    PinRow(Row),
+    /// Go to, or remove, entry `n` of [`Env::pins`].
+    OpenPin(usize),
+    RemovePin(usize),
+}
+
+/// A pinned or suggested folder, as listed in the pin menu.
+pub struct PinView {
+    pub label: String,
+    /// Where it is, for the tooltip.
+    pub detail: String,
+    /// Offered by DroidHaul rather than pinned by the user (can't be removed).
+    pub suggested: bool,
 }
 
 pub struct Placeholder {
@@ -120,6 +142,12 @@ pub struct Env<'a> {
     pub empty_hint: &'a str,
     /// Files on the clipboard can be pasted into this pane.
     pub paste: bool,
+    /// Pinned folders first, then suggestions.
+    pub pins: Vec<PinView>,
+    /// The open folder is pinned.
+    pub pinned_here: bool,
+    /// (total, free) bytes where this pane's folder is, shown in the footer.
+    pub free: Option<(u64, u64)>,
 }
 
 pub struct Pane {
@@ -149,6 +177,8 @@ pub struct Pane {
     /// Folder rows and the list area as drop targets, from the last frame.
     pub zones: Vec<(Rect, Option<String>)>,
     pub rect: Rect,
+    /// Folder sizes asked for in the open folder, by row key.
+    sizes: HashMap<String, FolderSize>,
 }
 
 impl Pane {
@@ -179,6 +209,7 @@ impl Pane {
             path_edit: None,
             zones: Vec::new(),
             rect: Rect::NOTHING,
+            sizes: HashMap::new(),
         }
     }
 
@@ -201,6 +232,7 @@ impl Pane {
         self.filter.clear();
         self.filter_open = false;
         self.scroll_offset = 0.0;
+        self.sizes.clear();
         self.reload()
     }
 
@@ -256,6 +288,26 @@ impl Pane {
         &self.rows
     }
 
+    /// Start showing a folder size as being worked out.
+    pub fn start_measure(&mut self, key: &str) {
+        self.sizes.insert(key.to_string(), FolderSize::default());
+    }
+
+    /// Progress of a folder size; ignored unless it was asked for in this folder.
+    pub fn set_size(&mut self, key: &str, size: FolderSize) {
+        if let Some(s) = self.sizes.get_mut(key) {
+            *s = size;
+            if size.done && self.sort == SortBy::Size {
+                self.rebuild_view();
+            }
+        }
+    }
+
+    /// Size of a row: a file's own, or a folder's once worked out.
+    fn size_of(&self, row: &Row) -> u64 {
+        if row.is_dir { self.sizes.get(&row.key).map(|s| s.bytes).unwrap_or(0) } else { row.size }
+    }
+
     pub fn selected_rows(&self) -> Vec<Row> {
         self.view.iter().map(|&i| &self.rows[i]).filter(|r| self.selected.contains(&r.key)).cloned().collect()
     }
@@ -269,6 +321,8 @@ impl Pane {
             })
             .collect();
         let rows = &self.rows;
+        let sizes = &self.sizes;
+        let size = |r: &Row| if r.is_dir { sizes.get(&r.key).map(|s| s.bytes).unwrap_or(0) } else { r.size };
         let (sort, asc) = (self.sort, self.ascending);
         // Start pages ("This PC", the device's storages) keep their own order.
         let keep_order = self.crumbs.is_empty() && sort == SortBy::Name && asc;
@@ -280,7 +334,7 @@ impl Pane {
             b.is_dir.cmp(&a.is_dir).then_with(|| {
                 let ord = match sort {
                     SortBy::Name => natural_cmp(&a.name, &b.name),
-                    SortBy::Size => a.size.cmp(&b.size).then_with(|| natural_cmp(&a.name, &b.name)),
+                    SortBy::Size => size(a).cmp(&size(b)).then_with(|| natural_cmp(&a.name, &b.name)),
                     SortBy::Modified => a.modified.cmp(&b.modified).then_with(|| natural_cmp(&a.name, &b.name)),
                 };
                 if asc { ord } else { ord.reverse() }
@@ -393,7 +447,7 @@ impl Pane {
         ui.add_space(4.0);
 
         // Right-hand tools first, so the path gets whatever width is left.
-        let tools_w = if self.filter_open { 220.0 } else { 64.0 };
+        let tools_w = if self.filter_open { 250.0 } else { 94.0 };
         let path_w = (ui.available_width() - tools_w).max(60.0);
         let (path_rect, path_resp) = ui.allocate_exact_size(vec2(path_w, 28.0), Sense::click());
         if let Some(text) = &mut self.path_edit {
@@ -442,6 +496,8 @@ impl Pane {
                 self.rebuild_view();
             }
         }
+        let pin = icon_button(ui, icon::PUSH_PIN, "Pinned folders", true);
+        egui::Popup::menu(&pin).show(|ui| Self::pin_menu(ui, !self.crumbs.is_empty(), env, actions));
         let filter_icon = if self.filter_open { icon::X } else { icon::MAGNIFYING_GLASS };
         if icon_button(ui, filter_icon, if self.filter_open { "Clear filter" } else { "Filter (Ctrl+F)" }, true).clicked() {
             if self.filter_open {
@@ -459,6 +515,51 @@ impl Pane {
             egui::Spinner::new().size(14.0).color(pal.muted).paint_at(ui, Rect::from_center_size(r.center(), vec2(14.0, 14.0)));
         } else if icon_button(ui, icon::ARROW_CLOCKWISE, "Refresh (F5)", true).clicked() {
             actions.push(Action::Refresh);
+        }
+    }
+
+    fn pin_menu(ui: &mut Ui, in_folder: bool, env: &Env, actions: &mut Vec<Action>) {
+        let pal = Pal::of(ui.ctx());
+        ui.set_min_width(240.0);
+        if env.pinned_here {
+            if ui.button(format!("{}  Unpin this folder", icon::PUSH_PIN_SLASH)).clicked() {
+                actions.push(Action::UnpinHere);
+                ui.close();
+            }
+        } else if ui.add_enabled(in_folder, egui::Button::new(format!("{}  Pin this folder", icon::PUSH_PIN))).clicked() {
+            actions.push(Action::PinHere);
+            ui.close();
+        }
+        ui.separator();
+        let mine: Vec<(usize, &PinView)> = env.pins.iter().enumerate().filter(|(_, p)| !p.suggested).collect();
+        let suggested: Vec<(usize, &PinView)> = env.pins.iter().enumerate().filter(|(_, p)| p.suggested).collect();
+        if mine.is_empty() {
+            ui.label(egui::RichText::new("Pin folders you use often to get back to them in one click.").size(SMALL).color(pal.muted));
+        }
+        for (i, p) in mine {
+            ui.horizontal(|ui| {
+                let open = ui.add(egui::Button::new(format!("{}  {}", icon::FOLDER, p.label)).frame(false));
+                if open.on_hover_text(&p.detail).clicked() {
+                    actions.push(Action::OpenPin(i));
+                    ui.close();
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if icon_button(ui, icon::X, "Unpin", true).clicked() {
+                        actions.push(Action::RemovePin(i));
+                    }
+                });
+            });
+        }
+        if !suggested.is_empty() {
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("Suggested").size(SMALL).color(pal.text2));
+            for (i, p) in suggested {
+                let open = ui.add(egui::Button::new(format!("{}  {}", icon::FOLDER, p.label)).frame(false));
+                if open.on_hover_text(&p.detail).clicked() {
+                    actions.push(Action::OpenPin(i));
+                    ui.close();
+                }
+            }
         }
     }
 
@@ -666,6 +767,7 @@ impl Pane {
         let rows = &self.rows;
         let view = &self.view;
         let cursor = self.cursor;
+        let sizes = &self.sizes;
         let mut zones = Vec::new();
         // show_rows places rows using the item spacing of the Ui it is given, so zero it here too.
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -706,9 +808,18 @@ impl Pane {
                     let note_rect = Rect::from_min_max(pos2(cols.size.min.x - 120.0, r.min.y), pos2(cols.date.map(|d| d.max.x).unwrap_or(cols.size.max.x), r.max.y));
                     clipped_text(ui, note_rect, &row.note, font(SMALL), pal.muted, Align2::RIGHT_CENTER);
                 } else {
-                    if !row.is_dir {
+                    let size_text = if row.is_dir {
+                        sizes.get(&row.key).map(|s| match (s.done, s.partial) {
+                            (false, _) => format!("{}…", droidhaul::human_size(s.bytes)),
+                            (true, true) => format!("≥ {}", droidhaul::human_size(s.bytes)),
+                            (true, false) => droidhaul::human_size(s.bytes),
+                        })
+                    } else {
+                        Some(droidhaul::human_size(row.size))
+                    };
+                    if let Some(text) = size_text {
                         let size_rect = Rect::from_min_max(pos2(cols.size.min.x, r.min.y), pos2(cols.size.max.x, r.max.y));
-                        clipped_text(ui, size_rect, &droidhaul::human_size(row.size), font(SMALL), pal.muted, Align2::RIGHT_CENTER);
+                        clipped_text(ui, size_rect, &text, font(SMALL), pal.muted, Align2::RIGHT_CENTER);
                     }
                     if let Some(date) = cols.date {
                         let date_rect = Rect::from_min_max(pos2(date.min.x, r.min.y), pos2(date.max.x, r.max.y));
@@ -817,6 +928,10 @@ impl Pane {
             actions.push(Action::Copy(rows.clone()));
             ui.close();
         }
+        if ui.add(egui::Button::new(format!("{}  Copy", icon::COPY)).shortcut_text("Ctrl+C")).clicked() {
+            actions.push(Action::ClipCopy(rows.clone()));
+            ui.close();
+        }
         if env.paste {
             let can = env.can_receive && crate::paste::has_files();
             let folder = rows.iter().find(|r| n == 1 && r.is_dir).cloned();
@@ -841,6 +956,14 @@ impl Pane {
                 ui.close();
             }
         ui.separator();
+        if rows.iter().any(|r| r.is_dir) && ui.button(format!("{}  Calculate size", icon::CHART_PIE)).clicked() {
+            actions.push(Action::MeasureSize(rows.clone()));
+            ui.close();
+        }
+        if n == 1 && rows[0].is_dir && !self.crumbs.is_empty() && ui.button(format!("{}  Pin folder", icon::PUSH_PIN)).clicked() {
+            actions.push(Action::PinRow(rows[0].clone()));
+            ui.close();
+        }
         if ui.add_enabled(env.can_modify, egui::Button::new(format!("{}  New folder", icon::FOLDER_PLUS))).clicked() {
             actions.push(Action::NewFolder);
             ui.close();
@@ -880,9 +1003,12 @@ impl Pane {
             if !self.filter.trim().is_empty() {
                 s += " (filtered)";
             }
+            if let Some((_, free)) = env.free {
+                s += &format!(" · {} free", droidhaul::human_size(free));
+            }
             s
         } else {
-            let files: u64 = sel.iter().filter(|r| !r.is_dir).map(|r| r.size).sum();
+            let files: u64 = sel.iter().map(|r| self.size_of(r)).sum();
             let folders = sel.iter().filter(|r| r.is_dir).count();
             let mut s = format!("{} selected", sel.len());
             if files > 0 {
@@ -956,7 +1082,7 @@ impl Pane {
         if env.placeholder.is_some() || self.path_edit.is_some() {
             return;
         }
-        let (m, keys) = ctx.input(|i| {
+        let (m, keys, copy) = ctx.input(|i| {
             let keys: Vec<Key> = [
                 Key::ArrowDown,
                 Key::ArrowUp,
@@ -975,14 +1101,23 @@ impl Pane {
                 Key::F,
                 Key::N,
                 Key::L,
+                Key::C,
                 Key::ArrowLeft,
                 Key::ArrowRight,
             ]
             .into_iter()
             .filter(|k| i.key_pressed(*k))
             .collect();
-            (i.modifiers, keys)
+            // The window turns Ctrl+C into a copy event rather than a key press.
+            let copy = i.events.iter().any(|e| matches!(e, egui::Event::Copy));
+            (i.modifiers, keys, copy)
         });
+        if copy {
+            let rows = self.selected_rows();
+            if !rows.is_empty() {
+                actions.push(Action::ClipCopy(rows));
+            }
+        }
         let n = self.view.len();
         let page = ((self.view_height / ROW_H) as usize).max(1);
         for key in keys {
@@ -1046,6 +1181,12 @@ impl Pane {
                 }
                 Key::N if m.command && m.shift && env.can_modify => actions.push(Action::NewFolder),
                 Key::L if m.command => self.path_edit = Some(self.path_text(env)),
+                Key::C if m.command && !copy => {
+                    let rows = self.selected_rows();
+                    if !rows.is_empty() {
+                        actions.push(Action::ClipCopy(rows));
+                    }
+                }
                 _ => {}
             }
             if m.alt {

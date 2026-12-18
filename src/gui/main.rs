@@ -27,7 +27,7 @@ macro_rules! dlog {
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -36,10 +36,10 @@ use droidhaul::backend::Kind;
 use droidhaul::transfer::{Conflict, Control, Job, Options, Phase, RemoteDir, RemoteItem, Snapshot, Spec};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-use pane::{Action, Crumb, Env, Pane, Placeholder, Row, Side};
+use pane::{Action, Crumb, Env, Pane, PinView, Placeholder, Row, Side};
 use settings::Settings;
 use theme::{BODY, Pal, SMALL, font, icon, icon_button, semibold};
-use worker::{Cmd, DeviceSlot, Msg, Session, Target};
+use worker::{Cmd, DeviceSlot, FolderSize, Msg, Session, Target};
 
 fn main() -> eframe::Result {
     update::handle_installer_hooks();
@@ -95,7 +95,33 @@ struct JobView {
     show_details: bool,
     /// Copying into a drag-and-drop staging folder.
     staging: bool,
+    /// A clipboard copy that waits, paused and out of sight, until something pastes.
+    standby: bool,
 }
+
+/// Device files on the clipboard, copied into a staging folder when something pastes them.
+struct ClipStage {
+    data: windows::Win32::System::Com::IDataObject,
+    state: Arc<dragout::OutState>,
+    items: Vec<RemoteItem>,
+    temp: PathBuf,
+    job: u64,
+}
+
+/// Where a pinned or suggested folder leads.
+enum PinTarget {
+    Local(PathBuf),
+    /// Names from the device root, storage first.
+    Device(Vec<String>),
+}
+
+/// Common phone folders offered in the pin menu, below the storage that is open.
+const SUGGESTED_PINS: [(&str, &[&str]); 4] = [
+    ("Camera", &["DCIM", "Camera"]),
+    ("Downloads", &["Download"]),
+    ("Pictures", &["Pictures"]),
+    ("WhatsApp media", &["Android", "media", "com.whatsapp", "WhatsApp", "Media"]),
+];
 
 // Only one dialog exists at a time, so the size difference between variants costs nothing.
 #[allow(clippy::large_enum_variant)]
@@ -153,6 +179,18 @@ struct App {
     updater: update::Updater,
     /// When the device root was last listed again while it showed no storages.
     empty_recheck: Instant,
+    ctx: egui::Context,
+    /// (total, free) bytes on the drive of the open PC folder.
+    local_space: Option<(u64, u64)>,
+    /// The user asked for `pending_path` (a pin or a typed path): say so if part is missing.
+    pending_explicit: bool,
+    /// Bumped when the PC pane changes folder, so folder-size threads for the old one stop.
+    local_measure_gen: Arc<AtomicU64>,
+    clip: Option<ClipStage>,
+    /// When it was last checked that the clipboard still holds `clip`.
+    clip_check: Instant,
+    /// The next job starts paused (a clipboard copy waiting for a paste).
+    next_paused: bool,
 }
 
 impl App {
@@ -201,8 +239,16 @@ impl App {
             inject: VecDeque::new(),
             updater: update::Updater::default(),
             empty_recheck: Instant::now(),
+            ctx: cc.egui_ctx.clone(),
+            local_space: None,
+            pending_explicit: false,
+            local_measure_gen: Arc::new(AtomicU64::new(0)),
+            clip: None,
+            clip_check: Instant::now(),
+            next_paused: false,
             settings,
         };
+        sweep_old_clip_folders();
         if app.settings.check_updates && !droidhaul::demo::enabled() {
             app.updater.spawn_check(cc.egui_ctx.clone());
         }
@@ -257,8 +303,9 @@ impl App {
         self.devices.iter().find(|d| &d.key == key)?.link
     }
 
+    /// Jobs running or queued; a clipboard copy nobody has pasted yet doesn't count.
     fn active_jobs(&self) -> usize {
-        self.jobs.iter().filter(|j| !j.done).count()
+        self.jobs.iter().filter(|j| !j.done && !j.standby).count()
     }
 
     fn device_name(&self) -> String {
@@ -296,6 +343,8 @@ impl App {
         };
         let id = self.next_session;
         self.next_session += 1;
+        // Clipboard items point at objects of the old connection.
+        self.retire_clip();
         let session = worker::connect(id, target.clone(), self.tx.clone(), ctx.clone());
         let root_id = match target.kind() {
             Kind::Mtp => droidhaul::mtp::ROOT_ID.to_string(),
@@ -353,6 +402,7 @@ impl App {
     // Navigation
 
     fn local_go(&mut self, crumbs: Vec<Crumb>, remember: bool) {
+        self.local_measure_gen.fetch_add(1, Ordering::SeqCst);
         let req = self.local.go(crumbs, remember);
         self.load_local(req);
     }
@@ -362,19 +412,26 @@ impl App {
             None => self.local.set_rows(local::roots()),
             Some(c) => {
                 let path = PathBuf::from(&c.key);
-                let tx = self.tx.clone();
+                let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
                 std::thread::spawn(move || {
-                    let _ = tx.send(Msg::LocalListing { req, result: local::list(&path) });
+                    let result = local::list(&path);
+                    let space = local::disk_space(&path);
+                    let _ = tx.send(Msg::LocalListing { req, result, space });
+                    ctx.request_repaint();
                 });
                 self.settings.local_dir = Some(PathBuf::from(&c.key));
             }
         }
         if self.local.crumbs.is_empty() {
             self.settings.local_dir = None;
+            self.local_space = None;
         }
     }
 
     fn device_go(&mut self, crumbs: Vec<Crumb>, remember: bool) {
+        if let Some(c) = &self.conn {
+            let _ = c.session.browse.send(Cmd::CancelMeasures);
+        }
         let req = self.device.go(crumbs, remember);
         self.load_device(req);
     }
@@ -438,7 +495,28 @@ impl App {
                 let from = if side == Side::Device { Side::Local } else { Side::Device };
                 self.copy(from, rows, into);
             }
-            Action::Paste(into) => self.paste(into),
+            Action::Paste(into) => match side {
+                Side::Device => self.paste(into),
+                Side::Local => self.paste_local(into),
+            },
+            Action::ClipCopy(rows) => self.clip_copy(side, rows),
+            Action::MeasureSize(rows) => self.measure(side, rows),
+            Action::PinHere => self.pin_here(side),
+            Action::UnpinHere => self.unpin_here(side),
+            Action::PinRow(row) => self.pin_row(side, row),
+            Action::OpenPin(i) => self.open_pin(side, i),
+            Action::RemovePin(i) => {
+                match side {
+                    Side::Local if i < self.settings.local_pins.len() => {
+                        self.settings.local_pins.remove(i);
+                    }
+                    Side::Device if i < self.settings.device_pins.len() => {
+                        self.settings.device_pins.remove(i);
+                    }
+                    _ => {}
+                }
+                self.settings.save();
+            }
             Action::Delete(rows) => self.dialog = Some(Dialog::Delete { side, rows }),
             Action::Rename(row) => self.dialog = Some(Dialog::Rename { side, name: row.name.clone(), row }),
             Action::NewFolder => {
@@ -487,6 +565,7 @@ impl App {
                     .collect();
                 self.device_go(Vec::new(), true);
                 self.pending_path = names.into();
+                self.pending_explicit = true;
             }
         }
     }
@@ -582,6 +661,9 @@ impl App {
         let id = self.next_job;
         self.next_job += 1;
         let job = Job::new(id, spec.clone(), opts);
+        if std::mem::take(&mut self.next_paused) {
+            job.control.pause();
+        }
         let view = JobView {
             id,
             title: job.title.clone(),
@@ -594,6 +676,7 @@ impl App {
             cleanup,
             show_details: false,
             staging: false,
+            standby: false,
         };
         let urgent = std::mem::take(&mut self.next_urgent);
         if conn.session.jobs.send(Cmd::Job(Box::new(job), urgent)).is_err() {
@@ -715,10 +798,15 @@ impl App {
                     self.reload(Side::Device);
                 }
                 Msg::JobDone { job, .. } => self.on_job_done(job),
-                Msg::LocalListing { req, result } if req == self.local.req => match result {
-                    Ok(rows) => self.local.set_rows(rows),
-                    Err(e) => self.local.set_error(e),
-                },
+                Msg::FolderSize { session: 0, key, size } => self.local.set_size(&key, size),
+                Msg::FolderSize { session, key, size } if session == current => self.device.set_size(&key, size),
+                Msg::LocalListing { req, result, space } if req == self.local.req => {
+                    self.local_space = space;
+                    match result {
+                        Ok(rows) => self.local.set_rows(rows),
+                        Err(e) => self.local.set_error(e),
+                    }
+                }
                 _ => {}
             }
         }
@@ -750,6 +838,10 @@ impl App {
                             Some(r.clone())
                         }
                         None => {
+                            if self.pending_explicit {
+                                let place = self.device.crumbs.last().map(|c| c.name.clone()).unwrap_or_else(|| self.device_name());
+                                self.toast(format!("Couldn't find '{name}' in {place}"), true);
+                            }
                             self.pending_path.clear();
                             None
                         }
@@ -760,6 +852,9 @@ impl App {
                     None
                 };
                 self.device.set_rows(rows);
+                if self.pending_path.is_empty() {
+                    self.pending_explicit = false;
+                }
                 if let Some(r) = next {
                     let mut crumbs = self.device.crumbs.clone();
                     crumbs.push(Crumb { key: r.key, name: r.name });
@@ -770,6 +865,7 @@ impl App {
             }
             Err(e) => {
                 self.pending_path.clear();
+                self.pending_explicit = false;
                 self.device.set_error(e);
             }
         }
@@ -831,9 +927,334 @@ impl App {
         }
         match self.active {
             Side::Device => self.paste(None),
+            Side::Local => self.paste_local(None),
+        }
+    }
+
+    /// The device files this app put on the clipboard, if the clipboard still holds them.
+    fn current_clip(&self) -> Option<&ClipStage> {
+        self.clip.as_ref().filter(|c| dragout::on_clipboard(&c.data))
+    }
+
+    /// Paste into the PC pane: device files copied in DroidHaul go straight there.
+    fn paste_local(&mut self, into: Option<Row>) {
+        if let Some(items) = self.current_clip().map(|c| c.items.clone()) {
+            let Some(dest) = self.local_dest(into.as_ref()) else {
+                self.toast("Open a folder on this PC first", true);
+                return;
+            };
+            if !self.ready() {
+                self.toast("Connect the device first", true);
+                return;
+            }
+            self.start_job(Spec::Download { sources: items, dest }, self.options(), None, None);
+        } else if paste::has_files() {
             // Only the device can receive files from the PC; say where to paste instead.
-            Side::Local if paste::has_files() => self.toast("To copy these files to the device, click the device pane and paste there", false),
-            Side::Local => {}
+            self.toast("To copy these files to the device, click the device pane and paste there", false);
+        }
+    }
+
+    /// Ctrl+C: put the rows on the Windows clipboard. PC files go on as they are; device
+    /// files are copied into a staging folder only once something pastes them.
+    fn clip_copy(&mut self, side: Side, rows: Vec<Row>) {
+        let count = |n: usize| if n == 1 { "1 item".to_string() } else { format!("{n} items") };
+        match side {
+            Side::Local => {
+                if self.local.crumbs.is_empty() {
+                    return;
+                }
+                let files: Vec<PathBuf> = rows.iter().filter_map(|r| r.path.clone()).collect();
+                if files.is_empty() {
+                    return;
+                }
+                self.retire_clip();
+                match dragout::copy_existing(files.clone()) {
+                    Ok(()) => self.toast(format!("Copied {}", count(files.len())), false),
+                    Err(e) => self.toast(format!("Couldn't copy to the clipboard: {e:#}"), true),
+                }
+            }
+            Side::Device => {
+                if self.device.crumbs.is_empty() || !self.ready() {
+                    return;
+                }
+                let items: Vec<RemoteItem> = rows.iter().filter_map(|r| self.remote_item(r)).collect();
+                if items.is_empty() {
+                    return;
+                }
+                self.retire_clip();
+                let temp = std::env::temp_dir().join("droidhaul-clip").join(format!("{}-{}", std::process::id(), self.next_job));
+                if let Err(e) = std::fs::create_dir_all(&temp) {
+                    self.toast(format!("Couldn't make a staging folder: {e}"), true);
+                    return;
+                }
+                // Placeholders, so whatever reads the list before pasting sees real paths.
+                let mut files = Vec::new();
+                for item in &items {
+                    let p = temp.join(droidhaul::transfer::local_name(&item.entry.name));
+                    let _ = if item.entry.is_dir { std::fs::create_dir_all(&p) } else { std::fs::File::create(&p).map(|_| ()) };
+                    files.push(p);
+                }
+                let opts = Options { conflict: Conflict::Replace, ..self.options() };
+                self.next_paused = true;
+                let Some(job) = self.start_job(Spec::Download { sources: items.clone(), dest: temp.clone() }, opts, None, None) else {
+                    let _ = std::fs::remove_dir_all(&temp);
+                    return;
+                };
+                let Some(view) = self.jobs.iter_mut().find(|j| j.id == job) else { return };
+                view.title = match items.as_slice() {
+                    [one] => format!("Copy '{}' for pasting", one.entry.name),
+                    many => format!("Copy {} items for pasting", many.len()),
+                };
+                view.staging = true;
+                view.standby = true;
+                let (snap, control) = (view.snap.clone(), view.control.clone());
+                match dragout::copy_staged(files, snap, control.clone()) {
+                    Ok((data, state)) => {
+                        self.clip = Some(ClipStage { data, state, items: items.clone(), temp, job });
+                        self.toast(format!("Copied {}. Paste in Explorer or in the PC pane.", count(items.len())), false);
+                    }
+                    Err(e) => {
+                        control.cancel();
+                        self.jobs.retain(|j| j.id != job);
+                        let _ = std::fs::remove_dir_all(&temp);
+                        self.toast(format!("Couldn't copy to the clipboard: {e:#}"), true);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Let go of the device files on the clipboard: take them off it if they are still
+    /// there, drop a copy nobody pasted, and delete the staging folder once it is free.
+    fn retire_clip(&mut self) {
+        let Some(c) = self.clip.take() else { return };
+        dragout::take_off_clipboard(&c.data);
+        if let Some(j) = self.jobs.iter().find(|j| j.id == c.job)
+            && j.standby {
+                j.control.cancel();
+                self.jobs.retain(|j| j.id != c.job);
+            }
+        self.drag_outs.push((c.state, c.temp, c.job));
+    }
+
+    /// Keep the clipboard copy's state in step: once something pastes, its copy shows in the
+    /// transfers like any other; once the clipboard holds something else, let it go.
+    fn watch_clip(&mut self) {
+        for j in &mut self.jobs {
+            if j.standby && !j.control.paused() {
+                j.standby = false;
+            }
+        }
+        if self.clip.is_some() && self.clip_check.elapsed() >= Duration::from_secs(1) {
+            self.clip_check = Instant::now();
+            if self.current_clip().is_none() {
+                self.retire_clip();
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Folder sizes and pins
+
+    /// Add up the size of the folders among `rows`, showing the total as it grows.
+    fn measure(&mut self, side: Side, rows: Vec<Row>) {
+        for r in rows.into_iter().filter(|r| r.is_dir) {
+            match side {
+                Side::Local => {
+                    let Some(path) = r.path.clone() else { continue };
+                    self.local.start_measure(&r.key);
+                    let (tx, ctx, gen_now) = (self.tx.clone(), self.ctx.clone(), self.local_measure_gen.clone());
+                    let mine = gen_now.load(Ordering::SeqCst);
+                    let key = r.key.clone();
+                    std::thread::spawn(move || {
+                        let send = |size: FolderSize| {
+                            let _ = tx.send(Msg::FolderSize { session: 0, key: key.clone(), size });
+                            ctx.request_repaint();
+                        };
+                        let mut size = FolderSize::default();
+                        let mut todo = vec![path];
+                        let mut sent = Instant::now();
+                        while let Some(dir) = todo.pop() {
+                            if gen_now.load(Ordering::SeqCst) != mine {
+                                return;
+                            }
+                            match std::fs::read_dir(&dir) {
+                                Ok(entries) => {
+                                    for e in entries.flatten() {
+                                        // Not following links keeps junction loops out.
+                                        match e.file_type() {
+                                            Ok(t) if t.is_dir() => todo.push(e.path()),
+                                            Ok(t) if t.is_file() => {
+                                                if let Ok(m) = e.metadata() {
+                                                    size.bytes += m.len();
+                                                    size.files += 1;
+                                                }
+                                            }
+                                            Ok(_) => {}
+                                            Err(_) => size.partial = true,
+                                        }
+                                    }
+                                }
+                                Err(_) => size.partial = true,
+                            }
+                            if sent.elapsed() >= Duration::from_millis(300) {
+                                sent = Instant::now();
+                                send(size);
+                            }
+                        }
+                        size.done = true;
+                        send(size);
+                    });
+                }
+                Side::Device => {
+                    let (Some(conn), Some(entry)) = (&self.conn, &r.entry) else { continue };
+                    let _ = conn.session.browse.send(Cmd::Measure { key: r.key.clone(), id: entry.id.clone() });
+                    self.device.start_measure(&r.key);
+                }
+            }
+        }
+    }
+
+    /// Pinned folders of one side, then (on the device) suggested ones not pinned yet.
+    fn pin_list(&self, side: Side) -> Vec<(PinView, PinTarget)> {
+        match side {
+            Side::Local => self
+                .settings
+                .local_pins
+                .iter()
+                .map(|p| {
+                    let label = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
+                    (PinView { label, detail: p.display().to_string(), suggested: false }, PinTarget::Local(p.clone()))
+                })
+                .collect(),
+            Side::Device => {
+                let view = |names: &[String], suggested: bool, label: Option<&str>| PinView {
+                    label: label.map(String::from).unwrap_or_else(|| names.last().cloned().unwrap_or_default()),
+                    detail: names.join(" › "),
+                    suggested,
+                };
+                let mut out: Vec<(PinView, PinTarget)> =
+                    self.settings.device_pins.iter().map(|n| (view(n, false, None), PinTarget::Device(n.clone()))).collect();
+                // Suggestions sit under the open storage, or the first one on the start page.
+                let storage = match self.device.crumbs.first() {
+                    Some(c) => Some(c.name.clone()),
+                    None => self.device.rows().first().map(|r| r.name.clone()),
+                };
+                if let Some(storage) = storage.filter(|_| self.ready()) {
+                    for (label, rest) in SUGGESTED_PINS {
+                        let mut names = vec![storage.clone()];
+                        names.extend(rest.iter().map(|s| s.to_string()));
+                        if !self.settings.device_pins.iter().any(|p| same_names(p, &names)) {
+                            out.push((view(&names, true, Some(label)), PinTarget::Device(names)));
+                        }
+                    }
+                }
+                out
+            }
+        }
+    }
+
+    fn pinned_here(&self, side: Side) -> bool {
+        match side {
+            Side::Local => self.local_dest(None).is_some_and(|here| self.settings.local_pins.iter().any(|p| same_path(p, &here))),
+            Side::Device => {
+                let here: Vec<String> = self.device.crumbs.iter().map(|c| c.name.clone()).collect();
+                !here.is_empty() && self.settings.device_pins.iter().any(|p| same_names(p, &here))
+            }
+        }
+    }
+
+    fn pin_here(&mut self, side: Side) {
+        match side {
+            Side::Local => {
+                let Some(here) = self.local_dest(None) else { return };
+                self.add_pin(PinTarget::Local(here));
+            }
+            Side::Device => {
+                let here: Vec<String> = self.device.crumbs.iter().map(|c| c.name.clone()).collect();
+                if !here.is_empty() {
+                    self.add_pin(PinTarget::Device(here));
+                }
+            }
+        }
+    }
+
+    fn pin_row(&mut self, side: Side, row: Row) {
+        match side {
+            Side::Local => {
+                if let Some(p) = row.path {
+                    self.add_pin(PinTarget::Local(p));
+                }
+            }
+            Side::Device => {
+                let mut names: Vec<String> = self.device.crumbs.iter().map(|c| c.name.clone()).collect();
+                names.push(row.name);
+                self.add_pin(PinTarget::Device(names));
+            }
+        }
+    }
+
+    fn add_pin(&mut self, target: PinTarget) {
+        let name = match target {
+            PinTarget::Local(p) => {
+                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
+                if !self.settings.local_pins.iter().any(|q| same_path(q, &p)) {
+                    self.settings.local_pins.push(p);
+                }
+                name
+            }
+            PinTarget::Device(names) => {
+                let name = names.last().cloned().unwrap_or_default();
+                if !self.settings.device_pins.iter().any(|q| same_names(q, &names)) {
+                    self.settings.device_pins.push(names);
+                }
+                name
+            }
+        };
+        self.settings.save();
+        self.toast(format!("Pinned '{name}'"), false);
+    }
+
+    fn unpin_here(&mut self, side: Side) {
+        match side {
+            Side::Local => {
+                let Some(here) = self.local_dest(None) else { return };
+                self.settings.local_pins.retain(|p| !same_path(p, &here));
+            }
+            Side::Device => {
+                let here: Vec<String> = self.device.crumbs.iter().map(|c| c.name.clone()).collect();
+                self.settings.device_pins.retain(|p| !same_names(p, &here));
+            }
+        }
+        self.settings.save();
+    }
+
+    fn open_pin(&mut self, side: Side, i: usize) {
+        let Some((view, target)) = self.pin_list(side).into_iter().nth(i) else { return };
+        match target {
+            PinTarget::Local(p) if p.is_dir() => self.local_go(local_crumbs(&p), true),
+            PinTarget::Local(p) => self.toast(format!("The pinned folder {} isn't there anymore", p.display()), true),
+            PinTarget::Device(names) => {
+                if !self.ready() {
+                    self.toast(format!("Connect the device to open {}", view.label), true);
+                    return;
+                }
+                // Start from the deepest folder on screen that is on the way, then go by name.
+                let mut shared = 0;
+                while shared < names.len()
+                    && shared < self.device.crumbs.len()
+                    && self.device.crumbs[shared].name.eq_ignore_ascii_case(&names[shared])
+                {
+                    shared += 1;
+                }
+                let start = self.device.crumbs[..shared].to_vec();
+                if shared == names.len() && start.len() == self.device.crumbs.len() {
+                    return;
+                }
+                self.device_go(start, true);
+                self.pending_path = names[shared..].iter().cloned().collect();
+                self.pending_explicit = true;
+            }
         }
     }
 
@@ -896,6 +1317,18 @@ impl App {
                 let targets: Vec<RemoteItem> = rows.iter().filter_map(|r| self.remote_item(r)).collect();
                 self.start_job(Spec::Delete { targets }, self.options(), None, None);
             }
+            "measure" | "clipcopy" => {
+                let side = side_of(arg);
+                let rows = if side == Side::Local { self.local.selected_rows() } else { self.device.selected_rows() };
+                if cmd == "measure" { self.measure(side, rows) } else { self.clip_copy(side, rows) }
+            }
+            "pin" => self.pin_here(side_of(arg)),
+            // openpin=<n>@device: entry n of the pin menu (pins first, then suggestions).
+            "openpin" => {
+                let (n, side) = arg.split_once('@').unwrap_or((arg, "device"));
+                self.open_pin(side_of(side), n.parse().unwrap_or(0));
+            }
+            "pastelocal" => self.paste_local(None),
             "mkdir" => self.make_folder(side_of(arg.split_once('@').map(|x| x.1).unwrap_or("device")), arg.split('@').next().unwrap_or("x").to_string()),
             "wait" if arg == "jobs" => {
                 if self.active_jobs() > 0 {
@@ -1033,6 +1466,28 @@ impl App {
     }
 }
 
+/// Same device folder: names compared the way the device does, ignoring case.
+fn same_names(a: &[String], b: &[String]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.eq_ignore_ascii_case(y))
+}
+
+/// Same PC folder, ignoring case and a trailing backslash.
+fn same_path(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| p.display().to_string().trim_end_matches('\\').to_lowercase();
+    norm(a) == norm(b)
+}
+
+/// Delete clipboard staging folders left behind by an earlier run that didn't close cleanly.
+fn sweep_old_clip_folders() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir().join("droidhaul-clip")) else { return };
+    for e in entries.flatten() {
+        let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age > Duration::from_secs(24 * 3600)));
+        if old {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
 /// Crumbs for a local folder: `C:\Users\Me` -> `C:`, `Users`, `Me`.
 fn local_crumbs(path: &Path) -> Vec<Crumb> {
     use std::path::Component;
@@ -1095,6 +1550,10 @@ impl eframe::App for App {
         self.tidy_drag_outs();
         self.global_keys(ctx);
         self.paste_shortcut(ctx);
+        self.watch_clip();
+        if self.clip.is_some() {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
 
         self.refresh_destinations();
         // Switching to "File transfer" resets the device's MTP session; asking again notices
@@ -1112,6 +1571,14 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        // Pasting needs this process, so take the device files off the clipboard.
+        if let Some(c) = self.clip.take() {
+            dragout::take_off_clipboard(&c.data);
+            if let Some(j) = self.jobs.iter().find(|j| j.id == c.job) {
+                j.control.cancel();
+            }
+            let _ = std::fs::remove_dir_all(&c.temp);
+        }
         self.settings.show_hidden = self.local.show_hidden;
         self.settings.save();
         self.updater.apply_on_exit();
@@ -1281,6 +1748,7 @@ impl App {
         ui.label(egui::RichText::new("Shortcuts").font(semibold(SMALL)).color(pal.text2));
         for (k, what) in [
             ("Ctrl+Enter", "Copy selection to the other side"),
+            ("Ctrl+C · Ctrl+V", "Copy · Paste with Explorer"),
             ("Space / Ctrl+A", "Check one / all"),
             ("Tab", "Switch pane"),
             ("Del · F2 · F5", "Delete · Rename · Refresh"),
@@ -1323,7 +1791,10 @@ impl App {
             placeholder: None,
             external_hover: ext_for(Side::Local),
             empty_hint: "",
-            paste: false,
+            paste: self.clip.is_some(),
+            pins: self.pin_list(Side::Local).into_iter().map(|(v, _)| v).collect(),
+            pinned_here: self.pinned_here(Side::Local),
+            free: self.local_space.filter(|_| !self.local.crumbs.is_empty()),
         };
         let device_env = Env {
             title_icon: if device_name.to_lowercase().contains("tab") { icon::DEVICE_TABLET } else { icon::DEVICE_MOBILE },
@@ -1338,11 +1809,15 @@ impl App {
             external_hover: ext_for(Side::Device),
             empty_hint: "Drop or paste files here to copy them to the device",
             paste: true,
+            pins: self.pin_list(Side::Device).into_iter().map(|(v, _)| v).collect(),
+            pinned_here: self.pinned_here(Side::Device),
+            free: None,
         };
 
-        let mut local_ui = ui.new_child(egui::UiBuilder::new().max_rect(left));
+        // Distinct ids, or the two panes' widgets share interaction state.
+        let mut local_ui = ui.new_child(egui::UiBuilder::new().max_rect(left).id_salt("local-pane"));
         let local_actions = self.local.ui(&mut local_ui, &local_env);
-        let mut device_ui = ui.new_child(egui::UiBuilder::new().max_rect(right));
+        let mut device_ui = ui.new_child(egui::UiBuilder::new().max_rect(right).id_salt("device-pane"));
         let device_actions = self.device.ui(&mut device_ui, &device_env);
 
         // Middle column: the two copy arrows; dragging it resizes the panes.
@@ -1432,8 +1907,8 @@ impl App {
             .inner_margin(egui::Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 ui.set_width(width - 26.0);
-                let running: Vec<u64> = self.jobs.iter().filter(|j| !j.done).map(|j| j.id).collect();
-                let main = running.first().copied().or_else(|| self.jobs.last().map(|j| j.id));
+                let running: Vec<u64> = self.jobs.iter().filter(|j| !j.done && !j.standby).map(|j| j.id).collect();
+                let main = running.first().copied().or_else(|| self.jobs.iter().rev().find(|j| !j.standby).map(|j| j.id));
                 match main {
                     None => {
                         ui.horizontal(|ui| {
@@ -1472,7 +1947,7 @@ impl App {
                                 });
                             }
                             egui::ScrollArea::vertical().max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
-                                let ids: Vec<u64> = self.jobs.iter().rev().map(|j| j.id).collect();
+                                let ids: Vec<u64> = self.jobs.iter().rev().filter(|j| !j.standby).map(|j| j.id).collect();
                                 for id in ids {
                                     ui.horizontal(|ui| self.job_row(ui, id, false));
                                     self.job_details(ui, id);
@@ -1780,6 +2255,9 @@ impl App {
                 external_hover: None,
                 empty_hint: "",
                 paste: self.active == Side::Device,
+                pins: Vec::new(),
+                pinned_here: false,
+                free: None,
             },
             Side::Device => Env {
                 title_icon: icon::DEVICE_TABLET,
@@ -1794,6 +2272,9 @@ impl App {
                 external_hover: None,
                 empty_hint: "",
                 paste: self.active == Side::Device,
+                pins: Vec::new(),
+                pinned_here: false,
+                free: None,
             },
         };
         match self.active {

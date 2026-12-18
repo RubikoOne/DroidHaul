@@ -87,6 +87,10 @@ pub enum Cmd {
     Space { storage_id: String },
     Mkdir { parent_id: String, name: String },
     Rename { entry: Entry, name: String },
+    /// Add up the size of a folder and everything in it; answered with `Msg::FolderSize`.
+    Measure { key: String, id: String },
+    /// Forget measurements still in progress (the folder on screen changed).
+    CancelMeasures,
     /// A transfer job; `true` puts it ahead of the queue (it then runs between the
     /// files of whatever job was running).
     Job(Box<Job>, bool),
@@ -104,7 +108,28 @@ pub enum Msg {
     Space { session: u64, storage_id: String, value: Option<(u64, u64)> },
     OpDone { session: u64, result: Result<String, String> },
     JobDone { job: u64 },
-    LocalListing { req: u64, result: Result<Vec<Row>, String> },
+    /// Progress or result of adding up a folder (`session` 0 for a folder on this PC).
+    FolderSize { session: u64, key: String, size: FolderSize },
+    /// A PC folder's contents, and (total, free) bytes on its drive.
+    LocalListing { req: u64, result: Result<Vec<Row>, String>, space: Option<(u64, u64)> },
+}
+
+/// What adding up a folder has found so far.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FolderSize {
+    pub bytes: u64,
+    pub files: u64,
+    pub done: bool,
+    /// Some folders inside could not be read, so the total is too low.
+    pub partial: bool,
+}
+
+/// A folder being added up on a device thread, one listing per turn of its loop.
+struct Measure {
+    key: String,
+    todo: Vec<String>,
+    size: FolderSize,
+    sent: Instant,
 }
 
 /// Handles to the threads of one connection. Dropping it lets them finish and exit.
@@ -153,6 +178,7 @@ fn run(session: u64, target: Target, main: bool, rx: Receiver<Cmd>, tx: Sender<M
         }
     };
     let mut jobs: VecDeque<Box<Job>> = VecDeque::new();
+    let mut measures: VecDeque<Measure> = VecDeque::new();
     let mut target = target;
     let mut last_try = Instant::now();
     let mut lost_since: Option<Instant> = None;
@@ -163,7 +189,7 @@ fn run(session: u64, target: Target, main: bool, rx: Receiver<Cmd>, tx: Sender<M
     let adb_dead = |t: &Target| matches!(t, Target::Adb { .. }) && die_after.is_some_and(|d| started.elapsed() > d);
 
     loop {
-        let runnable = dev.is_some() && jobs.iter().any(|j| !j.control.paused() || j.control.cancelled());
+        let runnable = dev.is_some() && (!measures.is_empty() || jobs.iter().any(|j| !j.control.paused() || j.control.cancelled()));
         let cmd = if runnable {
             match rx.try_recv() {
                 Ok(c) => Some(c),
@@ -184,14 +210,25 @@ fn run(session: u64, target: Target, main: bool, rx: Receiver<Cmd>, tx: Sender<M
         };
 
         if let Some(cmd) = cmd {
-            if let Cmd::Job(job, urgent) = cmd {
-                if urgent {
-                    jobs.push_front(job);
-                } else {
-                    jobs.push_back(job);
+            let cmd = match cmd {
+                Cmd::Job(job, urgent) => {
+                    if urgent {
+                        jobs.push_front(job);
+                    } else {
+                        jobs.push_back(job);
+                    }
+                    continue;
                 }
-                continue;
-            }
+                Cmd::Measure { key, id } => {
+                    measures.push_back(Measure { key, todo: vec![id], size: FolderSize::default(), sent: Instant::now() });
+                    continue;
+                }
+                Cmd::CancelMeasures => {
+                    measures.clear();
+                    continue;
+                }
+                other => other,
+            };
             if dev.is_none()
                 && let Ok(d) = target.open() {
                     dev = Some(d);
@@ -273,6 +310,46 @@ fn run(session: u64, target: Target, main: bool, rx: Receiver<Cmd>, tx: Sender<M
             send(Msg::Lost { session });
             continue;
         }
+        // One folder of a size measurement per turn, so listings and jobs keep moving.
+        if let Some(m) = measures.front_mut() {
+            let d = dev.as_ref().unwrap();
+            if let Some(id) = m.todo.pop() {
+                match d.list(&id) {
+                    Ok(children) => {
+                        for c in children {
+                            if c.is_dir {
+                                m.todo.push(c.id);
+                            } else {
+                                m.size.bytes += c.size;
+                                m.size.files += 1;
+                            }
+                        }
+                    }
+                    Err(e) if d.is_disconnect(&e) => {
+                        m.todo.push(id);
+                        dev = None;
+                        last_try = Instant::now();
+                        if main {
+                            for j in &jobs {
+                                j.set_waiting(true);
+                            }
+                            send(Msg::Lost { session });
+                        }
+                        continue;
+                    }
+                    Err(_) => m.size.partial = true,
+                }
+            }
+            m.size.done = m.todo.is_empty();
+            if m.size.done || m.sent.elapsed() >= Duration::from_millis(300) {
+                m.sent = Instant::now();
+                send(Msg::FolderSize { session, key: m.key.clone(), size: m.size });
+            }
+            if m.size.done {
+                measures.pop_front();
+            }
+        }
+
         for j in &jobs {
             j.set_paused(j.control.paused() && !j.control.cancelled());
         }
@@ -318,7 +395,7 @@ fn handle(dev: &dyn Backend, cmd: Cmd, session: u64, send: &dyn Fn(Msg)) -> bool
             let result = dev.rename(&entry, &name).map(|_| format!("Renamed to {name}")).map_err(|e| check(&e));
             send(Msg::OpDone { session, result });
         }
-        Cmd::Job(..) => unreachable!(),
+        Cmd::Job(..) | Cmd::Measure { .. } | Cmd::CancelMeasures => unreachable!(),
     }
     lost
 }
@@ -329,7 +406,7 @@ fn refuse(cmd: Cmd, session: u64, send: &dyn Fn(Msg)) {
         Cmd::List { req, .. } => send(Msg::Listing { session, req, result: Err(gone) }),
         Cmd::Space { storage_id } => send(Msg::Space { session, storage_id, value: None }),
         Cmd::Mkdir { .. } | Cmd::Rename { .. } => send(Msg::OpDone { session, result: Err(gone) }),
-        Cmd::Job(..) => unreachable!(),
+        Cmd::Job(..) | Cmd::Measure { .. } | Cmd::CancelMeasures => unreachable!(),
     }
 }
 

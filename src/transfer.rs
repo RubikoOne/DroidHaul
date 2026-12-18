@@ -519,7 +519,8 @@ impl Job {
                 self.undo_current_bytes();
                 let message = format!("{e:#}");
                 if is_out_of_space(&message) {
-                    self.stop = Some("the device is full".into());
+                    let full = if self.spec.is_upload() { "the device is full" } else { "this PC's drive is full" };
+                    self.stop = Some(full.into());
                     self.record(&shown, size, Outcome::Failed(message));
                     self.next += 1;
                     return Step::Continue;
@@ -688,9 +689,33 @@ impl Job {
                     }
                 }
                 if self.scan.is_empty() {
+                    self.check_local_space(&dest)?;
                     self.planned = true;
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Stop before copying anything when the PC's drive can't take the files that will
+    /// actually be written (files the conflict setting skips don't count).
+    fn check_local_space(&self, dest: &Path) -> Result<()> {
+        let Some(free) = local_free(dest) else { return Ok(()) };
+        let mut need = 0u64;
+        for item in &self.items {
+            let Kind::Download { dest, .. } = &item.kind else { continue };
+            let existing = fs::metadata(dest).ok().filter(|m| m.is_file());
+            let skipped = match (self.opts.conflict, existing) {
+                (Conflict::Skip, Some(_)) => true,
+                (Conflict::SkipSameSize, Some(m)) => m.len() == item.size,
+                _ => false,
+            };
+            if !skipped {
+                need += item.size;
+            }
+        }
+        if need > free {
+            bail!("not enough space on this PC: {} needed, {} free", crate::human_size(need), crate::human_size(free));
         }
         Ok(())
     }
@@ -1278,7 +1303,19 @@ fn is_cancel(e: &anyhow::Error) -> bool {
 
 fn is_out_of_space(message: &str) -> bool {
     let m = message.to_lowercase();
-    m.contains("no space left") || m.contains("disk is full") || m.contains("0x80070070") || m.contains("storage is full")
+    m.contains("no space left")
+        || m.contains("disk is full")
+        || m.contains("0x80070070")
+        || m.contains("storage is full")
+        || m.contains("not enough space on the disk")
+}
+
+/// Free bytes on the PC volume holding `path`.
+pub fn local_free(path: &Path) -> Option<u64> {
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let mut free = 0u64;
+    unsafe { GetDiskFreeSpaceExW(&windows::core::HSTRING::from(path.as_os_str()), Some(&mut free), None, None) }.ok()?;
+    Some(free)
 }
 
 pub fn part_path(dest: &Path) -> PathBuf {

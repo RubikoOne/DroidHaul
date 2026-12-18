@@ -35,7 +35,15 @@ comes loose.
   zip archives.
 - **Copy and paste from Explorer.** Copy files in Explorer (or any file manager),
   then press Ctrl+V in the device pane or right-click and choose **Paste**.
-  Right-clicking a device folder offers **Paste into folder**.
+  Right-clicking a device folder offers **Paste into folder**. It works the other way too:
+  press Ctrl+C on device files and paste them in Explorer (they're copied off the device
+  when you paste) or in DroidHaul's PC pane.
+- **Pinned folders.** Pin the folders you use most (the pin button above each pane) to get
+  back to them in one click. The device side also suggests common ones such as Camera and
+  Downloads. Device pins are kept by name, so they work over MTP and ADB alike.
+- **Sizes and space.** Right-click folders and choose **Calculate size** to add them up.
+  The PC pane shows the free space on its drive, and a copy stops before it starts when
+  the PC drive or the device doesn't have room for it.
 - **Transfer strip** with progress, speed, ETA, pause, cancel and retry.
 - **Shows the USB link** (USB 2.0, USB 3 at 5 Gb/s...) next to the device, and
   explains what limits the speed, such as a USB 2.0 cable on a phone and PC that
@@ -78,6 +86,7 @@ icon).
 | Keys | Action |
 | --- | --- |
 | Ctrl+Enter | Copy the selection to the other pane |
+| Ctrl+C / Ctrl+V | Copy to / paste from the clipboard |
 | Space / Ctrl+A | Check one / all |
 | Ctrl+F / Ctrl+L | Filter / type a path |
 | Del | Delete (to the Recycle Bin on the PC side) |

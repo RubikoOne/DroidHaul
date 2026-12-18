@@ -19,6 +19,11 @@ pub struct Settings {
     pub split: f32,
     /// Look for a new version on GitHub when the app starts.
     pub check_updates: bool,
+    /// Pinned folders on this PC.
+    pub local_pins: Vec<PathBuf>,
+    /// Pinned device folders, as names from the device root (storage first), so they work
+    /// over MTP and ADB alike.
+    pub device_pins: Vec<Vec<String>>,
 }
 
 impl Default for Settings {
@@ -33,6 +38,8 @@ impl Default for Settings {
             remember_folders: true,
             split: 0.5,
             check_updates: true,
+            local_pins: Vec::new(),
+            device_pins: Vec::new(),
         }
     }
 }
@@ -61,6 +68,13 @@ impl Settings {
                 "remember_folders" => s.remember_folders = value != "0",
                 "check_updates" => s.check_updates = value != "0",
                 "split" => s.split = value.parse().unwrap_or(0.5f32).clamp(0.2, 0.8),
+                "local_pin" if !value.is_empty() => s.local_pins.push(PathBuf::from(value)),
+                "device_pin" => {
+                    let names: Vec<String> = value.split('/').filter(|p| !p.is_empty()).map(String::from).collect();
+                    if !names.is_empty() {
+                        s.device_pins.push(names);
+                    }
+                }
                 _ => {}
             }
         }
@@ -81,7 +95,7 @@ impl Settings {
             String::new()
         };
         let device_path = if self.remember_folders { self.device_path.join("/") } else { String::new() };
-        let text = format!(
+        let mut text = format!(
             "local_dir={}\nconflict={}\nverify={}\nshow_hidden={}\nprefer_adb={}\ndevice_path={}\nremember_folders={}\nsplit={:.3}\ncheck_updates={}\n",
             local_dir,
             self.conflict.key(),
@@ -93,6 +107,12 @@ impl Settings {
             self.split,
             flag(self.check_updates),
         );
+        for p in &self.local_pins {
+            text += &format!("local_pin={}\n", p.display());
+        }
+        for names in &self.device_pins {
+            text += &format!("device_pin={}\n", names.join("/"));
+        }
         let _ = std::fs::write(path, text);
     }
 }

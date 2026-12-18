@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use droidhaul::transfer::{Phase, Snapshot};
+use droidhaul::transfer::{Control, Phase, Snapshot};
 use windows::Win32::Foundation::{
     DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC, E_FAIL, E_NOTIMPL,
     OLE_E_ADVISENOTSUPPORTED, S_OK,
@@ -28,7 +28,9 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
-use windows::Win32::System::Ole::{CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DoDragDrop, IDropSource, IDropSource_Impl, ReleaseStgMedium};
+use windows::Win32::System::Ole::{
+    CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DoDragDrop, IDropSource, IDropSource_Impl, OleFlushClipboard, OleSetClipboard, ReleaseStgMedium,
+};
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::UI::Shell::{CFSTR_PREFERREDDROPEFFECT, IDataObjectAsyncCapability, IDataObjectAsyncCapability_Impl, SHCreateStdEnumFmtEtc};
 use windows::core::{BOOL, HRESULT, Interface, Ref, implement, w};
@@ -57,7 +59,7 @@ fn preferred_effect_format() -> u16 {
 /// or cancel. Returns the effect and the shared state.
 pub fn run(files: Vec<PathBuf>, snap: Arc<Mutex<Snapshot>>) -> anyhow::Result<(DROPEFFECT, Arc<OutState>)> {
     let state = Arc::new(OutState::default());
-    let data = make_data_object(files, snap, state.clone())?;
+    let data = make_data_object(files, snap, state.clone(), None)?;
     let source: IDropSource = Source { state: state.clone() }.into();
     let mut effect = DROPEFFECT(0);
     unsafe {
@@ -66,13 +68,56 @@ pub fn run(files: Vec<PathBuf>, snap: Arc<Mutex<Snapshot>>) -> anyhow::Result<(D
     Ok((effect, state))
 }
 
+/// Put files that already exist on the clipboard, the way Explorer's Copy does. The data is
+/// handed over at once, so it stays on the clipboard after DroidHaul closes.
+pub fn copy_existing(files: Vec<PathBuf>) -> anyhow::Result<()> {
+    let done = Arc::new(Mutex::new(Snapshot { phase: Phase::Done, ..Default::default() }));
+    let data = make_data_object(files, done, Arc::new(OutState::default()), Some(Clip { on_demand: None }))?;
+    unsafe {
+        OleSetClipboard(&data)?;
+        OleFlushClipboard()?;
+    }
+    Ok(())
+}
+
+/// Put device files on the clipboard. `files` are placeholders in a staging folder that the
+/// copy job behind `snap` fills; the job waits, paused under `control`, until something
+/// pastes. Returns the data object (to check whether the clipboard still holds it) and the
+/// shared state (to know when an asynchronous paste is over).
+pub fn copy_staged(files: Vec<PathBuf>, snap: Arc<Mutex<Snapshot>>, control: Arc<Control>) -> anyhow::Result<(IDataObject, Arc<OutState>)> {
+    let state = Arc::new(OutState::default());
+    let data = make_data_object(files, snap, state.clone(), Some(Clip { on_demand: Some(control) }))?;
+    unsafe { OleSetClipboard(&data)? };
+    Ok((data, state))
+}
+
+/// Whether `data` is still what the clipboard holds.
+pub fn on_clipboard(data: &IDataObject) -> bool {
+    // The `windows` binding folds S_FALSE ("not current") into Ok, so call it directly.
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn OleIsCurrentClipboard(data: *mut std::ffi::c_void) -> HRESULT;
+    }
+    unsafe { OleIsCurrentClipboard(data.as_raw()) == S_OK }
+}
+
+/// Empty the clipboard if it still holds `data`.
+pub fn take_off_clipboard(data: &IDataObject) {
+    if on_clipboard(data) {
+        unsafe {
+            let _ = OleSetClipboard(None);
+        }
+    }
+}
+
 /// Create the data object on a multithreaded-apartment thread and return a proxy to it.
-fn make_data_object(files: Vec<PathBuf>, snap: Arc<Mutex<Snapshot>>, state: Arc<OutState>) -> anyhow::Result<IDataObject> {
+fn make_data_object(files: Vec<PathBuf>, snap: Arc<Mutex<Snapshot>>, state: Arc<OutState>, clip: Option<Clip>) -> anyhow::Result<IDataObject> {
     let (tx, rx) = std::sync::mpsc::channel::<Result<usize, String>>();
     std::thread::spawn(move || unsafe {
         // This thread joins the process's MTA; the device threads keep it alive afterwards.
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let obj: IDataObject = OutData { files, snap, state, extra: Mutex::new(Vec::new()), async_mode: AtomicBool::new(true) }.into();
+        let obj: IDataObject =
+            OutData { files, snap, state, extra: Mutex::new(Vec::new()), async_mode: AtomicBool::new(true), clip }.into();
         let sent = CoMarshalInterThreadInterfaceInStream(&IDataObject::IID, &obj).map(|s| s.into_raw() as usize);
         let _ = tx.send(sent.map_err(|e| e.to_string()));
     });
@@ -116,6 +161,14 @@ struct OutData {
     /// Formats other code stored with SetData (drag image helper, drop results).
     extra: Mutex<Vec<(u16, Vec<u8>)>>,
     async_mode: AtomicBool,
+    /// Set when the object sits on the clipboard rather than in a drag.
+    clip: Option<Clip>,
+}
+
+/// How a clipboard data object gets its files ready.
+struct Clip {
+    /// The staging copy waits, paused, until something asks for the files.
+    on_demand: Option<Arc<Control>>,
 }
 
 fn hglobal(bytes: &[u8]) -> windows::core::Result<STGMEDIUM> {
@@ -152,6 +205,9 @@ fn dropfiles(files: &[PathBuf]) -> Vec<u8> {
 impl OutData_Impl {
     /// Wait for the staging copy. Only a complete, error-free copy is handed out.
     fn wait_ready(&self) -> bool {
+        if let Some(control) = self.clip.as_ref().and_then(|c| c.on_demand.as_ref()) {
+            control.resume();
+        }
         loop {
             let s = self.snap.lock().unwrap().clone();
             if s.phase.finished() {
@@ -176,7 +232,10 @@ impl IDataObject_Impl for OutData_Impl {
         }
         if fe.cfFormat == CF_HDROP.0 {
             // While hovering, targets only peek at the list; at drop time it must be real.
-            let dropping = self.state.dropping.load(Ordering::SeqCst) || self.state.async_started.load(Ordering::SeqCst);
+            // On the clipboard every request is a paste.
+            let dropping = self.clip.is_some()
+                || self.state.dropping.load(Ordering::SeqCst)
+                || self.state.async_started.load(Ordering::SeqCst);
             if dropping && !self.wait_ready() {
                 return Err(E_FAIL.into());
             }
@@ -288,7 +347,7 @@ impl IDataObjectAsyncCapability_Impl for OutData_Impl {
 /// way Explorer does (StartOperation, GetData(CF_HDROP), copy, EndOperation) into `dest`.
 pub fn simulate_target(files: Vec<PathBuf>, snap: Arc<Mutex<Snapshot>>, dest: PathBuf) -> anyhow::Result<Vec<PathBuf>> {
     let state = Arc::new(OutState::default());
-    let data = make_data_object(files, snap, state.clone())?;
+    let data = make_data_object(files, snap, state.clone(), None)?;
     // Hand the proxy to a separate STA thread, as a drop target in another process would hold it.
     let stream = unsafe { CoMarshalInterThreadInterfaceInStream(&IDataObject::IID, &data)? };
     let raw = stream.into_raw() as usize;
